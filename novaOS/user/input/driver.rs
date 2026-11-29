@@ -12,6 +12,24 @@ mod tty;
 use hid::{Event, Keyboard};
 use runtime as rt;
 
+// A focused shell may be waiting for a filesystem command. Queue on the same
+// private capability, then apply backpressure when its ordinary IPC FIFO is full.
+fn session_event(out: u64, packet: &[u8], queued: bool) -> rt::Result<()> {
+    if !queued {
+        return rt::send(out, hid::wire::EVENT, packet);
+    }
+    match rt::send_frame(out, hid::wire::EVENT, packet, 0, false) {
+        Err(rt::WOULD_BLOCK) => loop {
+            match rt::send_for(out, hid::wire::EVENT, packet, rt::TIMEOUT) {
+                // The kernel removes the pending offer before returning TIMED_OUT.
+                Err(rt::TIMED_OUT) => continue,
+                result => return result,
+            }
+        },
+        result => result,
+    }
+}
+
 fn run_driver() -> rt::Result<()> {
     let (out, raw) = rt::channels()?;
     if rt::call(tty::CONSOLE, tty::INPUT.into(), 0, 0).status != rt::DENIED {
@@ -21,6 +39,7 @@ fn run_driver() -> rt::Result<()> {
     let mut set2 = set2::Set2::default();
     let mut generation = 0u32;
     let hz = rt::config(2);
+    let queued = rt::config(3) == 0x6f;
     if hz == 0 || hz > 1_000_000 {
         return Err(rt::BAD_ARGUMENT);
     }
@@ -31,7 +50,7 @@ fn run_driver() -> rt::Result<()> {
         let mut error = Ok(());
         let mut emit = |g: u32, event: Event| {
             if error.is_ok() {
-                error = rt::send(out, hid::wire::EVENT, &event.encode(g))
+                error = session_event(out, &event.encode(g), queued)
             }
         };
         let msg = match rt::receive_for(raw, (timeout * hz).div_ceil(1000).clamp(1, 15000)) {
