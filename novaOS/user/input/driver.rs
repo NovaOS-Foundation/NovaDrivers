@@ -14,13 +14,13 @@ use runtime as rt;
 
 // A focused shell may be waiting for a filesystem command. Queue on the same
 // private capability, then apply backpressure when its ordinary IPC FIFO is full.
-fn session_event(out: u64, packet: &[u8], queued: bool) -> rt::Result<()> {
+fn session_record(out: u64, kind: u64, packet: &[u8], queued: bool) -> rt::Result<()> {
     if !queued {
-        return rt::send(out, hid::wire::EVENT, packet);
+        return rt::send(out, kind, packet);
     }
-    match rt::send_frame(out, hid::wire::EVENT, packet, 0, false) {
+    match rt::send_frame(out, kind, packet, 0, false) {
         Err(rt::WOULD_BLOCK) => loop {
-            match rt::send_for(out, hid::wire::EVENT, packet, rt::TIMEOUT) {
+            match rt::send_for(out, kind, packet, rt::TIMEOUT) {
                 // The kernel removes the pending offer before returning TIMED_OUT.
                 Err(rt::TIMED_OUT) => continue,
                 result => return result,
@@ -50,7 +50,7 @@ fn run_driver() -> rt::Result<()> {
         let mut error = Ok(());
         let mut emit = |g: u32, event: Event| {
             if error.is_ok() {
-                error = session_event(out, &event.encode(g), queued)
+                error = session_record(out, hid::wire::EVENT, &event.encode(g), queued)
             }
         };
         let msg = match rt::receive_for(raw, (timeout * hz).div_ceil(1000).clamp(1, 15000)) {
@@ -74,7 +74,7 @@ fn run_driver() -> rt::Result<()> {
             return Err(rt::BAD_ARGUMENT);
         }
         if b == [4] {
-            return rt::send(out, hid::wire::END, &[]);
+            return session_record(out, hid::wire::END, &[], queued);
         }
         if rt::config(1) == 1 {
             if let [5, byte] = b {
@@ -107,7 +107,7 @@ fn run_driver() -> rt::Result<()> {
                 3 if g == generation && b.len() == 5 => {
                     keyboard.take().ok_or(rt::REVOKED)?.detach(|e| emit(g, e));
                     error?;
-                    rt::send(out, hid::wire::DETACHED, &g.to_le_bytes())?;
+                    session_record(out, hid::wire::DETACHED, &g.to_le_bytes(), queued)?;
                     continue;
                 }
                 _ => return Err(rt::REVOKED),
