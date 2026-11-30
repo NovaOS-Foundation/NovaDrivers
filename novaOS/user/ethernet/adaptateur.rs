@@ -40,6 +40,15 @@ fn preparer(
     }
     Ok(())
 }
+#[cfg(ethernet_socle)]
+#[path="ipv4.rs"]
+mod ipv4;
+#[cfg(ethernet_socle)]
+#[path="net_wire.rs"]
+mod net_wire;
+#[cfg(ethernet_socle)]
+fn autorisee(frame:&[u8])->bool { net_wire::link_rx(&net_wire::LAB,frame) }
+#[cfg(not(ethernet_socle))]
 fn autorisee(frame: &[u8]) -> bool {
     frame.len() >= 60
         && frame[..6] == [0x52, 0x54, 0, 0x12, 0x34, 0x56]
@@ -56,6 +65,7 @@ pub(super) fn executer(handle: u64, epoch: u64) -> Result<()> {
     let mut seq = 0;
     let mut coupons = [None; 16];
     let mut rx = 0;
+    let mut avant_revocation = cfg(19).max(1);
     let mut saturation_verifiee = false;
     loop {
         let msg = lien.recevoir(DRIVER)?;
@@ -176,7 +186,7 @@ pub(super) fn executer(handle: u64, epoch: u64) -> Result<()> {
                 if published.is_ok() {
                     match cfg(16) {
                         3 => return Err(CANCELLED),
-                        6 => {
+                        6 if { avant_revocation=avant_revocation.saturating_sub(arg); avant_revocation==0 } => {
                             let ancien = hw(7, 0);
                             require(matches!(ancien, Err(DENIED | REVOKED)))?;
                             lien.envoyer(DRIVER, &pair(REVOKED, 0))?;
