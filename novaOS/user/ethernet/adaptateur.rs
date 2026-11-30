@@ -247,3 +247,10 @@ pub(super) fn executer(handle: u64, epoch: u64) -> Result<()> {
         }
     }
 }
+
+#[cfg(ethernet_auto)]
+#[path="auto_link.rs"]
+mod auto_link;
+#[cfg(ethernet_auto)]
+#[path="udp_wire.rs"]
+mod udp_wire;
