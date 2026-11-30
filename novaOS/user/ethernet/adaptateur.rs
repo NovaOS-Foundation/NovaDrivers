@@ -46,7 +46,12 @@ mod ipv4;
 #[cfg(ethernet_socle)]
 #[path="net_wire.rs"]
 mod net_wire;
-#[cfg(ethernet_socle)]
+#[cfg(ethernet_config)]
+#[path="config_link.rs"]
+mod config_link;
+#[cfg(ethernet_config)]
+fn autorisee(frame:&[u8])->bool{config_link::link_rx(frame)}
+#[cfg(all(ethernet_socle,not(ethernet_config)))]
 fn autorisee(frame:&[u8])->bool { net_wire::link_rx(&net_wire::LAB,frame) }
 #[cfg(not(ethernet_socle))]
 fn autorisee(frame: &[u8]) -> bool {
