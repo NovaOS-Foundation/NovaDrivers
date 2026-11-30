@@ -44,7 +44,7 @@ fn autorisee(frame: &[u8]) -> bool {
     frame.len() >= 60
         && frame[..6] == [0x52, 0x54, 0, 0x12, 0x34, 0x56]
         && frame[6..12] == [2, 0x4e, 0x56, 0, 0, 1]
-        && frame[12..14] == [0x88, 0xb5]
+        && frame[12..14] == if cfg!(ethernet_ipv4) { [8, 0] } else { [0x88, 0xb5] }
 }
 pub(super) fn executer(handle: u64, epoch: u64) -> Result<()> {
     require(
