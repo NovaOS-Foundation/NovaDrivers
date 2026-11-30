@@ -1,0 +1,425 @@
+mod modele;
+mod support;
+use ethernet_pci::{
+    domaine::Sens,
+    port::Etat,
+    registres,
+    selection::{Famille, Profil, Selection, choisir},
+    silicium::{self, Erreur, Lien, Rx},
+};
+use support::*;
+const PROFILS: [Profil; 3] = [Profil::AlxB0, Profil::I219Tgp, Profil::I82574L];
+
+#[test]
+fn identites_et_variantes() {
+    let mut reconnus = 0;
+    let mut profils = 0;
+    for v in [0x1969, 0x8086] {
+        for d in 0..=u16::MAX {
+            let ref_id = choisir(0x020000, v, d, 0xff);
+            if matches!(ref_id, Selection::Reference(_)) {
+                reconnus += 1;
+            }
+            for r in [0, 0x10, 0x20] {
+                if let Selection::Modele(p) = choisir(0x020000, v, d, r) {
+                    assert_eq!(ref_id, Selection::Reference(p.famille()));
+                    profils += 1;
+                }
+            }
+        }
+    }
+    assert_eq!((reconnus, profils), (120, 10));
+    assert_eq!(choisir(0x028000, 0x8086, 0x15fc, 0x20), Selection::Inconnue);
+    assert_eq!(
+        choisir(0x020000, 0x8086, 0x10d3, 1),
+        Selection::Reference(Famille::E1000e)
+    );
+    assert_eq!(
+        choisir(0x020000, 0x1969, 0xe0a1, 0x10),
+        Selection::Modele(Profil::AlxB0)
+    );
+    assert_eq!(
+        choisir(0x020000, 0x8086, 0x15fc, 0x20),
+        Selection::Modele(Profil::I219Tgp)
+    );
+}
+
+#[test]
+fn registres_station_phy_et_irq() {
+    for p in PROFILS {
+        let alx = p == Profil::AlxB0;
+        let (lo, hi) = if alx {
+            (0x23456789, 0x0211)
+        } else {
+            (0x45231102, 0x80008967)
+        };
+        assert_eq!(
+            silicium::station(p, lo, hi).unwrap(),
+            [2, 0x11, 0x23, 0x45, 0x67, 0x89]
+        );
+        assert!(silicium::station(p, 0, 0).is_err());
+        assert_eq!(silicium::lien(p, [4, 0], 0).unwrap(), Lien::Coupe);
+        assert_eq!(silicium::lien(p, [0, 4], 0).unwrap(), Lien::Negociation);
+        assert!(silicium::lien(p, [0xffff, 0xffff], u32::MAX).is_err());
+        for (i, mbits) in [10, 100, 1000].into_iter().enumerate() {
+            for duplex in [false, true] {
+                let stat = if alx {
+                    0x800 | ((i as u32) << 14) | ((duplex as u32) << 13)
+                } else {
+                    2 | ((i as u32) << 6) | duplex as u32
+                };
+                assert_eq!(
+                    silicium::lien(p, [0, 0x24], stat),
+                    if mbits == 1000 && !duplex {
+                        Err(Erreur::Etat)
+                    } else {
+                        Ok(Lien::Actif { mbits, duplex })
+                    }
+                );
+            }
+        }
+        let mut d = port(p);
+        d.irq(bail(), if alx { 0x1000 } else { 4 }).unwrap();
+        assert_eq!(d.lien, Lien::Negociation);
+        assert_eq!(
+            d.irq(bail(), if alx { 1 << 10 } else { 0x40 }),
+            Err(Erreur::Quarantaine)
+        );
+        assert_eq!(d.etat, Etat::Quarantaine);
+    }
+    assert_eq!(
+        registres::relancer_negociation(0x1000, 0x01e1, 0x200),
+        Ok(0x1200)
+    );
+    for cmd in [0x8000, 0x4000, 0x0800, 0x0400, 0x0080, 0xffff] {
+        assert!(registres::relancer_negociation(cmd, 0x01e1, 0x200).is_err());
+    }
+    assert!(registres::relancer_negociation(0, 1, 0).is_err());
+    assert!(registres::relancer_negociation(0x1000, 1, 0x100).is_err());
+}
+
+fn echanger(p: Profil) {
+    let intel = p != Profil::AlxB0;
+    let mut bus = modele::Bus::nouveau(intel);
+    let mut nic = modele::Nic::nouveau(intel);
+    let mut port = port_neuf(p);
+    for i in 0..10 {
+        let w = port.configuration_anneaux(bail(), i).unwrap().unwrap();
+        nic.ecrire(w.offset, w.bits, w.valeur);
+    }
+    assert!(port.configuration_anneaux(bail(), 10).unwrap().is_none());
+    assert!(nic.bases_valides());
+    assert!(!bus.dma(0x100000, 1, 1));
+    bus.bme = true;
+    assert!(!bus.dma(0x100000, 1, 2) && !bus.dma(0x200000, 1, 1));
+    assert!(!bus.dma(0x180000 - 1, 2, 1));
+    assert!(!bus.dma(0x345000, 1, 2));
+    assert_eq!(bus.dma(0x1000, 1, 2), intel);
+    port.lien(bail(), [0, 0x24], if intel { 0x83 } else { 0xa800 })
+        .unwrap();
+    let mut buf = [0xac; 1514];
+    for seq in 0..520u16 {
+        let index = seq as u8;
+        let tx = trame(true, [14, 60, 512, 1514][usize::from(seq) % 4], seq);
+        let desc = port.emettre(bail(), index % 8, &tx, &mut buf).unwrap();
+        assert_eq!(desc.index, index);
+        bus.cpu(
+            0x10_0000 + u64::from(index) * 2048,
+            &buf[..tx.len().max(60)],
+        );
+        bus.cpu(0x1000 + 16 * u64::from(index), &desc.octets);
+        let w = registres::producteur(p, true, index);
+        nic.ecrire(w.offset, w.bits, w.valeur);
+        let wire = nic.transmettre(&mut bus);
+        assert_eq!(&wire[..tx.len()], tx);
+        assert!(wire[tx.len()..].iter().all(|&b| b == 0));
+        let c = if intel {
+            let snap = bus.copie(0x1000 + 16 * u64::from(index), 16);
+            port.dd_intel(bail(), index, desc.serie, &snap.try_into().unwrap())
+                .unwrap()
+        } else {
+            port.cons_alx(bail(), u16::from(index.wrapping_add(1)), desc.serie)
+                .unwrap()
+        };
+        assert_eq!(c, 1 << (index % 8));
+        let rx = port.preter_rx(bail()).unwrap();
+        let stride = if intel { 16 } else { 8 };
+        assert_eq!(rx.longueur, stride);
+        bus.cpu(
+            0x2000 + u64::from(stride) * u64::from(index),
+            &rx.octets[..stride as usize],
+        );
+        let w = registres::producteur(p, false, index);
+        nic.ecrire(w.offset, w.bits, w.valeur);
+        let input = trame(false, if seq % 2 == 0 { 60 } else { 1514 }, seq);
+        let rrd = nic.injecter(&mut bus, &input);
+        let tr = bus.copie(0x20_0000 + 2048 * u64::from(index), input.len());
+        assert_eq!(tr, input);
+        assert_eq!(
+            port.recevoir(bail(), index, rx.serie, &rrd, &tr),
+            Ok(Rx::Trame(input.len()))
+        );
+        let irq = port.irq(bail(), nic.icr()).unwrap();
+        assert!(irq.tx && irq.rx);
+        if let Some(val) = irq.acquitter {
+            nic.ecrire(0x1600, 32, val);
+        }
+        assert_eq!(nic.cause, 0);
+    }
+    assert_eq!(nic.acquits, 520);
+    assert_eq!(port.retirer(bail()), Ok(Etat::Retire));
+    assert!(bus.retirer(true, true));
+    assert!(!bus.dma(0x100000, 1, 1));
+    assert_eq!(bus.interne, [0xd6; 512]);
+}
+#[test]
+fn alx_b0_520_tx_rx() {
+    echanger(Profil::AlxB0);
+}
+#[test]
+fn intel_tgp_520_tx_rx() {
+    echanger(Profil::I219Tgp);
+}
+#[test]
+fn intel_82574_520_tx_rx() {
+    echanger(Profil::I82574L);
+}
+
+#[test]
+fn mappings_errones_et_saturation() {
+    for p in PROFILS {
+        let m = carte(p);
+        for n in 0..7 {
+            let mut k = m;
+            match n {
+                0 => k.rx.base = k.tx.base,
+                1 => k.donnees_rx.sens = Sens::DescripteurMixte,
+                2 => k.donnees_tx.base = u64::MAX - 4095,
+                3 => k.donnees_tx.pages -= 1,
+                4 => k.tx.base += 1,
+                5 => {
+                    k.retours = if k.retours.is_some() {
+                        None
+                    } else {
+                        Some(k.rx)
+                    }
+                }
+                _ => k.rx.sens = Sens::Ecrire,
+            }
+            assert_eq!(k.verifier(p), Err(Erreur::Dma));
+        }
+        let mut d = port(p);
+        let f = trame(true, 60, 1);
+        let mut tmp = [0; 60];
+        assert_eq!(d.emettre(bail(), 0, &f, &mut tmp), Err(Erreur::Etat));
+        d.lien(
+            bail(),
+            [0x24; 2],
+            if p == Profil::AlxB0 { 0xa800 } else { 0x83 },
+        )
+        .unwrap();
+        let mut autre = bail();
+        autre.incarnation += 1;
+        assert_eq!(d.emettre(autre, 1, &f, &mut tmp), Err(Erreur::Liaison));
+        let mut faux = f.clone();
+        faux[0] = 0xff;
+        assert_eq!(d.emettre(bail(), 0, &faux, &mut tmp), Err(Erreur::Filtre));
+        for n in 0..8 {
+            d.emettre(bail(), n, &f, &mut tmp).unwrap();
+        }
+        assert_eq!(d.emettre(bail(), 0, &f, &mut tmp), Err(Erreur::Plein));
+        for _ in 0..255 {
+            d.preter_rx(bail()).unwrap();
+        }
+        assert_eq!(d.preter_rx(bail()), Err(Erreur::Plein));
+        assert_eq!(d.retirer(bail()), Ok(Etat::Quarantaine));
+        assert_eq!(d.preter_rx(bail()), Err(Erreur::Etat));
+    }
+}
+
+#[test]
+fn erreurs_rx_retrait_et_perte_de_recu() {
+    for p in PROFILS {
+        let intel = p != Profil::AlxB0;
+        let mut d = port(p);
+        d.preter_rx(bail()).unwrap();
+        let mut desc = [0u8; 16];
+        let tr = trame(false, 60, 0);
+        assert_eq!(d.recevoir(bail(), 0, 1, &desc, &tr), Ok(Rx::Attente));
+        if intel {
+            desc[8] = 3;
+            desc[11] = 1;
+            desc[12] = 60;
+        } else {
+            desc[2] = 1;
+            desc[12] = 64;
+            desc[15] = 0x81;
+        }
+        assert_eq!(d.recevoir(bail(), 0, 1, &desc, &tr), Ok(Rx::Rejet));
+        d.preter_rx(bail()).unwrap();
+        assert_eq!(
+            d.recevoir(bail(), 0, 1, &desc, &tr),
+            Err(Erreur::Quarantaine)
+        );
+        let mut b = modele::Bus::nouveau(intel);
+        b.bme = true;
+        b.en_vol = 1;
+        assert!(!b.retirer(true, true));
+        assert_eq!(b.quarantaine, if intel { 258 } else { 259 });
+        b.en_vol = 0;
+        assert!(!b.retirer(false, true));
+        assert!(!b.retirer(true, false));
+        assert!(b.retirer(true, true));
+        assert_eq!(b.interne, [0xd6; 512]);
+    }
+}
+
+#[test]
+fn refus_rejeu_apres_un_tour_et_writeback_etranger() {
+    for p in PROFILS {
+        let mut d = port(p);
+        d.lien(
+            bail(),
+            [0x24; 2],
+            if p == Profil::AlxB0 { 0xa800 } else { 0x83 },
+        )
+        .unwrap();
+        let data = trame(true, 60, 7);
+        let mut b = [0; 60];
+        for i in 0..=256u64 {
+            let tx = d.emettre(bail(), 0, &data, &mut b).unwrap();
+            let mut wb = tx.octets;
+            wb[12] = 1;
+            let serie = if i == 256 { 1 } else { i + 1 };
+            let r = if p == Profil::AlxB0 {
+                d.cons_alx(bail(), u16::from(tx.index.wrapping_add(1)), serie)
+            } else {
+                d.dd_intel(bail(), tx.index, serie, &wb)
+            };
+            if i == 256 {
+                assert_eq!(r, Err(Erreur::Quarantaine));
+            } else {
+                assert_eq!(r, Ok(1));
+            }
+        }
+    }
+    let mut d = port(Profil::I219Tgp);
+    d.lien(bail(), [0x24; 2], 0x83).unwrap();
+    let mut tmp = [0; 60];
+    let mut wb = d
+        .emettre(bail(), 1, &trame(true, 60, 1), &mut tmp)
+        .unwrap()
+        .octets;
+    wb[12] = 1;
+    wb[0] ^= 16;
+    assert_eq!(d.dd_intel(bail(), 0, 1, &wb), Err(Erreur::Quarantaine));
+    assert!(!silicium::interruption(Profil::I82574L, 2).unwrap().tx);
+}
+
+#[test]
+fn revision_propriete_phy_errata_et_repos() {
+    use ethernet_pci::variante::{Observations, Route, examiner, repos_avant_reset};
+    let instantane = || Observations {
+        bar0_octets: 0x20000,
+        commande_pci: 2,
+        route: Route::MsiRemappe,
+        proprietaire_phy: true,
+        phy_attendu: 0x12345001,
+        phy_lu: [0x12345001; 2],
+        extcnf_ctrl: 0x20,
+        fflt_dbg: 0x1000,
+    };
+    for p in PROFILS {
+        assert_eq!(examiner(p, &instantane()), Ok(()));
+        for cause in 0..7 {
+            let mut s = instantane();
+            match cause {
+                0 => s.phy_lu[1] ^= 1,
+                1 => s.commande_pci |= 4,
+                2 => s.bar0_octets = 0x1000,
+                3 => s.proprietaire_phy = false,
+                4 => s.route = Route::MsixRemappe,
+                5 => s.commande_pci |= 1,
+                _ => {
+                    s.phy_lu = [u32::MAX; 2];
+                    s.phy_attendu = u32::MAX;
+                }
+            }
+            assert!(examiner(p, &s).is_err());
+        }
+    }
+    let mut s = instantane();
+    s.commande_pci |= 0x400;
+    assert!(examiner(Profil::AlxB0, &s).is_err());
+    assert!(examiner(Profil::I219Tgp, &s).is_ok());
+    s.route = Route::IntxExclusive;
+    assert!(examiner(Profil::I219Tgp, &s).is_err());
+    for (flag, dbg) in [(0, 0x1000), (0x20, 0), (u32::MAX, u32::MAX)] {
+        let mut s = instantane();
+        s.extcnf_ctrl = flag;
+        s.fflt_dbg = dbg;
+        assert!(examiner(Profil::I219Tgp, &s).is_err());
+    }
+    for p in PROFILS {
+        assert!(repos_avant_reset(p, u32::MAX, None).is_err());
+        assert!(repos_avant_reset(p, if p == Profil::AlxB0 { 1 } else { 0x80000 }, None).is_err());
+        assert!(repos_avant_reset(p, 0, (p == Profil::I219Tgp).then_some(0)).is_ok());
+    }
+    assert!(repos_avant_reset(Profil::I219Tgp, 0, None).is_err());
+    assert!(repos_avant_reset(Profil::I219Tgp, 0, Some(0x100)).is_err());
+}
+
+#[test]
+fn programmation_unique_et_sens_des_commandes_mac() {
+    for p in PROFILS {
+        let mut d = port_neuf(p);
+        assert!(d.preter_rx(bail()).is_err());
+        assert!(d.configuration_anneaux(bail(), 1).is_err());
+        for i in 0..10 {
+            assert!(d.configuration_anneaux(bail(), i).unwrap().is_some());
+        }
+        assert!(d.configuration_anneaux(bail(), 10).unwrap().is_none());
+        assert!(d.configuration_anneaux(bail(), 0).is_err());
+        assert!(registres::moteurs(p, Lien::Negociation, 0).is_err());
+        for mbits in [10, 100, 1000] {
+            for duplex in [false, true] {
+                for i in 0..4 {
+                    let proposition = registres::moteurs(p, Lien::Actif { mbits, duplex }, i);
+                    if mbits == 1000 && !duplex {
+                        assert_eq!(proposition, Err(Erreur::Etat));
+                        continue;
+                    }
+                    let w = proposition.unwrap().unwrap();
+                    assert_eq!(w.bits & !w.masque, 0);
+                    if p == Profil::AlxB0 && w.offset == 0x1480 {
+                        assert_eq!(w.bits & 0x06008000, 0);
+                        assert_eq!((w.bits >> 20) & 3, if mbits == 1000 { 2 } else { 1 });
+                        assert_eq!((w.bits >> 5) & 1, u32::from(duplex));
+                    }
+                }
+            }
+        }
+        for i in 0..(if p == Profil::AlxB0 { 4 } else { 3 }) {
+            let w = registres::arret(p, i).unwrap();
+            assert!(w.bits == 0 || (w.offset == 0xd8 && w.bits == u32::MAX));
+        }
+    }
+}
+
+#[test]
+fn commandes_mdio_clauses_et_adresses_par_profil() {
+    use ethernet_pci::phy;
+    for (p, bar, base, relance) in [
+        (Profil::AlxB0, 0x1414, 0x07a0_0000, 0x0780_1200),
+        (Profil::I219Tgp, 0x0020, 0x0840_0000, 0x0440_1200),
+        (Profil::I82574L, 0x0020, 0x0820_0000, 0x0420_1200),
+    ] {
+        let v = phy::lire_annonce(p);
+        assert_eq!(
+            (v.bar, v.commandes),
+            (bar, [base, base | 0x40000, base | 0x90000])
+        );
+        assert_eq!(phy::relancer(p, 0x1000, 0x1e1, 0x200), Ok(relance));
+        assert!(phy::relancer(p, 0x9000, 0x1e1, 0x200).is_err());
+    }
+}

@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: MIT
+//! Oracle indépendant. NIC, IOMMU et RAM du stockage sont des objets du banc.
+//! Le périphérique consomme la représentation en octets produite par le pilote.
+use std::collections::BTreeMap;
+
+pub struct Bus {
+    pages: BTreeMap<u64, (u8, Box<[u8; 4096]>)>,
+    pub interne: [u8; 512],
+    pub bme: bool,
+    pub en_vol: usize,
+    pub quarantaine: usize,
+}
+impl Bus {
+    pub fn nouveau(intel: bool) -> Self {
+        let mut b = Self {
+            pages: BTreeMap::new(),
+            interne: [0xd6; 512],
+            bme: false,
+            en_vol: 0,
+            quarantaine: 0,
+        };
+        for (addr, n, perms) in [
+            (0x1000, 1, if intel { 3 } else { 1 }),
+            (0x2000, 1, if intel { 3 } else { 1 }),
+            (0x3000, if intel { 0 } else { 1 }, 2),
+            (0x10_0000, 128, 1),
+            (0x20_0000, 128, 2),
+        ] {
+            for i in 0..n {
+                b.pages
+                    .insert(addr + i * 4096, (perms, Box::new([0; 4096])));
+            }
+        }
+        b
+    }
+    pub fn cpu(&mut self, addr: u64, data: &[u8]) {
+        let page = self.pages.get_mut(&(addr & !4095)).unwrap();
+        let k = (addr & 4095) as usize;
+        page.1[k..k + data.len()].copy_from_slice(data);
+    }
+    pub fn copie(&self, addr: u64, n: usize) -> Vec<u8> {
+        let k = (addr & 4095) as usize;
+        self.pages[&(addr & !4095)].1[k..k + n].to_vec()
+    }
+    pub fn dma(&self, addr: u64, n: usize, dir: u8) -> bool {
+        self.bme
+            && n > 0
+            && addr.checked_add(n as u64 - 1).is_some_and(|fin| {
+                (addr / 4096..=fin / 4096).all(|p| {
+                    self.pages
+                        .get(&(p * 4096))
+                        .is_some_and(|m| m.0 & dir == dir)
+                })
+            })
+    }
+    pub fn retirer(&mut self, achevement: bool, invalidation: bool) -> bool {
+        self.bme = false;
+        if self.en_vol != 0 || !achevement || !invalidation {
+            self.quarantaine = self.pages.len();
+            return false;
+        }
+        self.pages.clear();
+        self.quarantaine = 0;
+        true
+    }
+}
+
+pub struct Nic {
+    pub intel: bool,
+    regs: BTreeMap<u16, u32>,
+    pub cause: u32,
+    tx: u8,
+    rx: u8,
+    pub acquits: usize,
+}
+impl Nic {
+    pub fn nouveau(intel: bool) -> Self {
+        Self {
+            intel,
+            regs: BTreeMap::new(),
+            cause: 0,
+            tx: 0,
+            rx: 0,
+            acquits: 0,
+        }
+    }
+    pub fn ecrire(&mut self, off: u16, bits: u8, val: u32) {
+        let size = if !self.intel && [0x15e0, 0x15f2].contains(&off) {
+            16
+        } else {
+            32
+        };
+        assert_eq!(size, bits, "largeur registre {off:x}");
+        if self.intel {
+            assert!(
+                [
+                    0x3800, 0x3804, 0x3808, 0x3810, 0x3818, 0x2800, 0x2804, 0x2808, 0x2810, 0x2818
+                ]
+                .contains(&off)
+            );
+        } else {
+            assert!(
+                [
+                    0x1544, 0x1580, 0x1584, 0x1540, 0x1550, 0x1560, 0x1564, 0x1568, 0x1578, 0x1534,
+                    0x15e0, 0x15f2, 0x1600
+                ]
+                .contains(&off)
+            );
+            if off == 0x1600 {
+                assert_eq!(val & !self.cause, 0);
+                self.cause &= !val;
+                self.acquits += 1;
+            }
+        }
+        self.regs.insert(off, val);
+    }
+    pub fn bases_valides(&self) -> bool {
+        let required: &[(u16, u32)] = if self.intel {
+            &[
+                (0x3800, 0x1000),
+                (0x3804, 0),
+                (0x3808, 4096),
+                (0x2800, 0x2000),
+                (0x2804, 0),
+                (0x2808, 4096),
+                (0x3810, 0),
+                (0x2810, 0),
+            ]
+        } else {
+            &[
+                (0x1544, 0),
+                (0x1580, 0x1000),
+                (0x1584, 256),
+                (0x1540, 0),
+                (0x1550, 0x2000),
+                (0x1560, 256),
+                (0x1564, 2048),
+                (0x1568, 0x3000),
+                (0x1578, 256),
+                (0x1534, 1),
+            ]
+        };
+        required.iter().all(|(k, v)| self.regs.get(k) == Some(v))
+    }
+    pub fn transmettre(&mut self, b: &mut Bus) -> Vec<u8> {
+        let base = if self.intel { 0x3800 } else { 0x1580 };
+        let tail = if self.intel { 0x3818 } else { 0x15f2 };
+        assert_ne!(self.regs[&tail], u32::from(self.tx));
+        let ptr = u64::from(self.regs[&base]) + 16 * u64::from(self.tx);
+        assert!(b.dma(ptr, 16, 1));
+        let desc = b.copie(ptr, 16);
+        let (addr, len) = if self.intel {
+            assert_eq!(desc[11], 11);
+            assert_eq!(desc[12], 0);
+            (
+                u64::from_le_bytes(desc[..8].try_into().unwrap()),
+                u16::from_le_bytes([desc[8], desc[9]]),
+            )
+        } else {
+            assert_eq!(u32::from_le_bytes(desc[4..8].try_into().unwrap()), 1 << 31);
+            (
+                u64::from_le_bytes(desc[8..].try_into().unwrap()),
+                u16::from_le_bytes([desc[0], desc[1]]),
+            )
+        };
+        assert!(b.dma(addr, len as usize, 1));
+        if self.intel {
+            assert!(b.dma(ptr + 12, 1, 2));
+            b.cpu(ptr + 12, &[1]);
+            self.cause |= 1;
+        } else {
+            self.cause |= 0x8000;
+        }
+        self.tx = self.tx.wrapping_add(1);
+        b.copie(addr, len as usize)
+    }
+    pub fn injecter(&mut self, b: &mut Bus, data: &[u8]) -> [u8; 16] {
+        let (base, t, step) = if self.intel {
+            (0x2800, 0x2818, 16)
+        } else {
+            (0x1550, 0x15e0, 8)
+        };
+        let ptr = u64::from(self.regs[&base]) + step * u64::from(self.rx);
+        let next = self.rx.wrapping_add(1);
+        assert_eq!(
+            self.regs[&t],
+            u32::from(if self.intel { self.rx } else { next })
+        );
+        assert!(b.dma(ptr, step as usize, 1));
+        let addr = u64::from_le_bytes(b.copie(ptr, 8).try_into().unwrap());
+        assert!(b.dma(addr, data.len(), 2));
+        b.cpu(addr, data);
+        let mut d = [0u8; 16];
+        let dest = if self.intel {
+            self.cause |= 0x80;
+            d[8] = 3;
+            d[12..14].copy_from_slice(&(data.len() as u16).to_le_bytes());
+            ptr
+        } else {
+            self.cause |= 0x10000;
+            let r = 1 + (u32::from(self.rx) << 4);
+            d[..4].copy_from_slice(&(r << 16).to_le_bytes());
+            d[12..].copy_from_slice(&(0x80000000 + (data.len() as u32 + 4)).to_le_bytes());
+            u64::from(self.regs[&0x1568]) + 16 * u64::from(self.rx)
+        };
+        assert!(b.dma(dest, 16, 2));
+        b.cpu(dest, &d);
+        self.rx = next;
+        d
+    }
+    pub fn icr(&mut self) -> u32 {
+        if self.intel {
+            self.acquits += 1;
+            std::mem::take(&mut self.cause)
+        } else {
+            self.cause
+        }
+    }
+}

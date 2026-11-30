@@ -1,0 +1,11 @@
+famille,vendor,device,revision,profil
+alx,1969,e091,10,AlxB0
+alx,1969,e0a1,10,AlxB0
+alx,1969,e0b1,10,AlxB0
+e1000e,8086,15f4,20,I219Tgp
+e1000e,8086,15f5,20,I219Tgp
+e1000e,8086,15f9,20,I219Tgp
+e1000e,8086,15fa,20,I219Tgp
+e1000e,8086,15fb,20,I219Tgp
+e1000e,8086,15fc,20,I219Tgp
+e1000e,8086,10d3,00,I82574L
