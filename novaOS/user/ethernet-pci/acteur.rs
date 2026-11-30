@@ -74,6 +74,17 @@ mod mediateur;
 
 #[unsafe(no_mangle)]
 extern "C" fn run() -> ! {
+    #[cfg(identification_passive)]
+    if config(0) == 0x4e56413850434931 {
+        let ident = config(1);
+        let classe = config(2);
+        let resultat = selection::choisir((classe >> 8) as u32, ident as u16,
+                                          (ident >> 16) as u16, classe as u8);
+        let sans_cap = call(IPC_BOOTSTRAP, 0, 0, 0).status == DENIED;
+        exit(if sans_cap && matches!(resultat, Selection::Modele(p) if p.famille() == FAMILLE) {
+            0
+        } else { REFUSED });
+    }
     if config(0) != SERVICE {
         exit(DENIED);
     }

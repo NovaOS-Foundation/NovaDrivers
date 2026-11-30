@@ -14,8 +14,10 @@ test = false
 
 [features]
 reprise-4e1 = []
+inventaire-passif = []
 
 [dependencies]
+novaos-catalogue = { path = "../../libs/catalogue-pilotes" }
 novaos-gestionnaire-sim = { path = "../../libs/gestionnaire-pilotes" }
 sha2 = { version = "0.10.9", default-features = false }
 spin = { version = "0.9.9", default-features = false, features = ["spin_mutex","mutex"] }
@@ -32,4 +34,10 @@ strip = true
 [[bin]]
 name = "pair"
 path = "pair.rs"
+test = false
+
+[[bin]]
+name = "inventaire"
+path = "inventaire.rs"
+required-features = ["inventaire-passif"]
 test = false
