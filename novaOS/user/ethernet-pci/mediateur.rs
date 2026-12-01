@@ -85,7 +85,13 @@ impl Adaptateur {
         };
         let v = lire(c, 14)?;
         let b = &v.payload[..v.len as usize];
-        require(b.len() == 29 && b[0] == 1 && b[8] <= 1)?;
+        let transition = match (profil, b) {
+            (Profil::I82574L, [1, ..]) if b.len() == 29 => None,
+            (Profil::I219Tgp | Profil::AlxB0, [2, ..]) if b.len() == 37 =>
+                Some([crate::dword(&b[29..]), crate::dword(&b[33..])]),
+            _ => return Err(REFUSED),
+        };
+        require(b[8] <= 1)?;
         use ethernet_pci::variante::{Observations, Route, examiner};
         let route = match b[7] {
             1 => Route::IntxExclusive,
@@ -104,6 +110,7 @@ impl Adaptateur {
                 phy_lu: [crate::dword(&b[13..]), crate::dword(&b[17..])],
                 extcnf_ctrl: crate::dword(&b[21..]),
                 fflt_dbg: crate::dword(&b[25..]),
+                transition,
             },
         )
         .map_err(|_| REFUSED)?;

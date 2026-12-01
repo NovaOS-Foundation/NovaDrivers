@@ -319,7 +319,7 @@ fn refus_rejeu_apres_un_tour_et_writeback_etranger() {
 #[test]
 fn revision_propriete_phy_errata_et_repos() {
     use ethernet_pci::variante::{Observations, Route, examiner, repos_avant_reset};
-    let instantane = || Observations {
+    let instantane = |profil| Observations {
         bar0_octets: 0x20000,
         commande_pci: 2,
         route: Route::MsiRemappe,
@@ -328,11 +328,16 @@ fn revision_propriete_phy_errata_et_repos() {
         phy_lu: [0x12345001; 2],
         extcnf_ctrl: 0x20,
         fflt_dbg: 0x1000,
+        transition: match profil {
+            Profil::AlxB0 => Some([0x402, 2]),
+            Profil::I219Tgp => Some([0, 0x20]),
+            Profil::I82574L => None,
+        },
     };
     for p in PROFILS {
-        assert_eq!(examiner(p, &instantane()), Ok(()));
+        assert_eq!(examiner(p, &instantane(p)), Ok(()));
         for cause in 0..7 {
-            let mut s = instantane();
+            let mut s = instantane(p);
             match cause {
                 0 => s.phy_lu[1] ^= 1,
                 1 => s.commande_pci |= 4,
@@ -348,17 +353,29 @@ fn revision_propriete_phy_errata_et_repos() {
             assert!(examiner(p, &s).is_err());
         }
     }
-    let mut s = instantane();
+    let mut s = instantane(Profil::I219Tgp);
     s.commande_pci |= 0x400;
     assert!(examiner(Profil::AlxB0, &s).is_err());
     assert!(examiner(Profil::I219Tgp, &s).is_ok());
     s.route = Route::IntxExclusive;
     assert!(examiner(Profil::I219Tgp, &s).is_err());
     for (flag, dbg) in [(0, 0x1000), (0x20, 0), (u32::MAX, u32::MAX)] {
-        let mut s = instantane();
+        let mut s = instantane(Profil::I219Tgp);
         s.extcnf_ctrl = flag;
         s.fflt_dbg = dbg;
         assert!(examiner(Profil::I219Tgp, &s).is_err());
+    }
+    for (p, transition) in [
+        (Profil::I219Tgp, None),
+        (Profil::I219Tgp, Some([0x20, 0x20])),
+        (Profil::I219Tgp, Some([0x80, 0x20])),
+        (Profil::AlxB0, None),
+        (Profil::AlxB0, Some([0x406, 2])),
+        (Profil::AlxB0, Some([0x10002, 2])),
+    ] {
+        let mut s = instantane(p);
+        s.transition = transition;
+        assert!(examiner(p, &s).is_err());
     }
     for p in PROFILS {
         assert!(repos_avant_reset(p, u32::MAX, None).is_err());

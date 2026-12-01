@@ -19,6 +19,10 @@ pub struct Observations {
     pub proprietaire_phy: bool,
     pub extcnf_ctrl: u32,
     pub fflt_dbg: u32,
+    /// Échantillon initial et valeur soumise par le courtier privé de cette
+    /// incarnation, pendant la remise exclusive. Le dernier échantillon est
+    /// commande_pci (ALX) ou extcnf_ctrl (TGP).
+    pub transition: Option<[u32; 2]>,
 }
 
 /// Au montage, le courtier a une route dédiée et le domaine reste fermé à BME.
@@ -55,6 +59,23 @@ pub fn examiner(p: Profil, o: &Observations) -> Result<(), Erreur> {
             || o.fflt_dbg & 0x1000 == 0)
     {
         return Err(Erreur::Etat);
+    }
+    match (p, o.transition) {
+        (Profil::AlxB0, Some([avant, ecrit])) => {
+            // Refuser tout changement de décodage, BME ou autre fonction. Le
+            // courtier doit avoir masqué les sources avant de rendre INTx livrable.
+            if avant > u32::from(u16::MAX) || ecrit != avant & !0x400
+                || ecrit != u32::from(o.commande_pci) {
+                return Err(Erreur::Etat);
+            }
+        }
+        (Profil::I219Tgp, Some([avant, ecrit])) => {
+            if avant & 0x20 != 0 || ecrit != avant | 0x20 || ecrit != o.extcnf_ctrl {
+                return Err(Erreur::Etat);
+            }
+        }
+        (Profil::I82574L, None) => {}
+        _ => return Err(Erreur::Etat),
     }
     Ok(())
 }

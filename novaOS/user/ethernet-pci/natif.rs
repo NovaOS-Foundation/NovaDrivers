@@ -12,11 +12,13 @@ mod portail;
 struct Message([u8; 128]);
 fn rpc(cle: u64, m: &mut Message) -> Result<()> {
     let r = call(portail::PORTAL, cle, m.0.as_mut_ptr() as u64, 128);
-    if r.status == OK && r.value == 128 {
-        Ok(())
-    } else {
-        Err(r.status)
+    if r.status != OK {
+        return Err(r.status);
     }
+    if r.value != m.0.len() as u64 {
+        return Err(REFUSED);
+    }
+    Ok(())
 }
 pub(super) fn executer() -> Result<()> {
     let cle = config(1);
@@ -65,24 +67,17 @@ pub(super) fn executer() -> Result<()> {
     if !matches!(lien, silicium::Lien::Actif { .. }) {
         return Err(REFUSED);
     }
+    if config(4) == 2 {
+        let lien = crate::canal::Canal::new(config(15), config(14), config(14))?;
+        return crate::commun::servir(lien, || Ok(Adaptateur::nouveau(cle, p)));
+    }
     let mut trame = [0u8; 60];
     trame[..6].copy_from_slice(&pair);
     trame[6..12].copy_from_slice(&station);
     trame[12..18].copy_from_slice(b"\x88\xb5NVT1");
     trame[18..26].copy_from_slice(&config(2).to_le_bytes());
     trame[26..34].copy_from_slice(&config(3).to_le_bytes());
-    m.0 = [0; 128];
-    m.0[0] = 2;
-    m.0[8..24].copy_from_slice(&silicium::decrire_tx(p, 0x3000, 60));
-    m.0[24..40].copy_from_slice(&silicium::decrire_rx(0x4000));
-    m.0[40..100].copy_from_slice(&trame);
-    // Le courtier doit refuser un descripteur dirigé hors du bail avant BME.
-    m.0[10] = 1;
-    if rpc(cle, &mut m) != Err(DENIED) {
-        return Err(REFUSED);
-    }
-    m.0[10] = 0;
-    rpc(cle, &mut m)?;
+    soumettre(cle, p, &trame)?;
     if config(4) == 1 {
         // Injection de qualification dans la VM uniquement : disparition du
         // pilote après sa première soumission, sans appel de fermeture.
@@ -90,26 +85,119 @@ pub(super) fn executer() -> Result<()> {
             core::arch::asm!("ud2", options(noreturn));
         }
     }
-    m.0 = [0; 128];
-    m.0[0] = 3;
-    rpc(cle, &mut m)?;
-    let desc: &[u8; 16] = m.0[24..40].try_into().unwrap();
-    let rx = silicium::retour_rx(p, 0, desc).map_err(|_| REFUSED)?;
-    if !matches!(rx, Rx::Trame(60))
-        || m.0[20] & 1 == 0
-        || m.0[40..46] != station
-        || m.0[46..52] != pair
-        || m.0[52..54] != trame[12..14]
-        || &m.0[54..58] != b"NVR1"
-        || m.0[58..100] != trame[18..]
+    let retour = collecter(cle, p)?;
+    if retour[..6] != station
+        || retour[6..12] != pair
+        || retour[12..14] != trame[12..14]
+        || &retour[14..18] != b"NVR1"
+        || retour[18..] != trame[18..]
     {
         return Err(REFUSED);
     }
-    m.0 = [0; 128];
+    fermer(cle)
+}
+
+fn soumettre(cle: u64, p: Profil, trame: &[u8; 60]) -> Result<()> {
+    let mut m = Message([0; 128]);
+    m.0[0] = 2;
+    m.0[8..24].copy_from_slice(&silicium::decrire_tx(p, 0x3000, 60));
+    m.0[24..40].copy_from_slice(&silicium::decrire_rx(0x4000));
+    m.0[40..100].copy_from_slice(trame);
+    // Le courtier doit refuser un descripteur dirigé hors du bail avant BME.
+    m.0[10] = 1;
+    if rpc(cle, &mut m) != Err(DENIED) {
+        return Err(REFUSED);
+    }
+    m.0[10] = 0;
+    rpc(cle, &mut m)?;
+    Ok(())
+}
+
+fn collecter(cle: u64, p: Profil) -> Result<[u8; 60]> {
+    let mut m = Message([0; 128]);
+    m.0[0] = 3;
+    rpc(cle, &mut m)?;
+    let desc = m.0[24..40].try_into().unwrap();
+    if silicium::retour_rx(p, 0, desc) != Ok(Rx::Trame(60)) || m.0[20] & 1 == 0 {
+        return Err(REFUSED);
+    }
+    Ok(m.0[40..100].try_into().unwrap())
+}
+
+fn fermer(cle: u64) -> Result<()> {
+    let mut m = Message([0; 128]);
     m.0[0] = 4;
     rpc(cle, &mut m)?;
     if rpc(cle, &mut m) != Err(REVOKED) {
         return Err(REFUSED);
     }
     Ok(())
+}
+
+// Un descripteur TX et un descripteur RX sont délégués dans ce profil de banc.
+// La confirmation visible du coupon exige les DD matériels des deux anneaux.
+enum Transfert {
+    Libre,
+    Prepare(usize, [u8; 60]),
+    EnVol(usize),
+    Recu([u8; 60]),
+    Rendu,
+}
+struct Adaptateur {
+    cle: u64,
+    profil: Profil,
+    transfert: Transfert,
+}
+impl Adaptateur {
+    fn nouveau(cle: u64, profil: Profil) -> Self {
+        Self {
+            cle,
+            profil,
+            transfert: Transfert::Libre,
+        }
+    }
+}
+impl crate::commun::Backend for Adaptateur {
+    fn preparer(&mut self, coupon: usize, frame: &[u8]) -> Result<()> {
+        if !matches!(self.transfert, Transfert::Libre) || coupon >= crate::backend::CREDITS {
+            return Err(REFUSED);
+        }
+        self.transfert = Transfert::Prepare(coupon, frame.try_into().map_err(|_| REFUSED)?);
+        Ok(())
+    }
+    fn publier(&mut self, n: usize) -> Result<()> {
+        let Transfert::Prepare(coupon, frame) = self.transfert else {
+            return Err(REFUSED);
+        };
+        if n != 1 {
+            return Err(REFUSED);
+        }
+        soumettre(self.cle, self.profil, &frame)?;
+        self.transfert = Transfert::EnVol(coupon);
+        Ok(())
+    }
+    fn completions(&mut self, n: usize) -> Result<u8> {
+        if n != 1 {
+            return Err(REFUSED);
+        }
+        let Transfert::EnVol(coupon) = self.transfert else {
+            return Ok(0);
+        };
+        self.transfert = Transfert::Recu(collecter(self.cle, self.profil)?);
+        Ok(1 << coupon)
+    }
+    fn recevoir(&mut self, dst: &mut [u8; crate::canal::FRAME]) -> Result<Option<usize>> {
+        let Transfert::Recu(frame) = self.transfert else {
+            return Ok(None);
+        };
+        dst[..60].copy_from_slice(&frame);
+        self.transfert = Transfert::Rendu;
+        Ok(Some(60))
+    }
+    fn fermer(self) -> Result<()> {
+        if !matches!(self.transfert, Transfert::Rendu) {
+            return Err(REFUSED);
+        }
+        fermer(self.cle)
+    }
 }
