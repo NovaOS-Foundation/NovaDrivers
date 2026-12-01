@@ -71,9 +71,13 @@ mod backend;
 #[path = "../ethernet/servir_backend.rs"]
 mod commun;
 mod mediateur;
+#[cfg(courtier_natif_q35)]
+mod natif;
 
 #[unsafe(no_mangle)]
 extern "C" fn run() -> ! {
+    #[cfg(courtier_natif_q35)]
+    if config(0)==u64::from_le_bytes(*b"NVTD8257") {exit(natif::executer().err().unwrap_or(OK));}
     #[cfg(identification_passive)]
     if config(0) == 0x4e56413850434931 {
         let ident = config(1);

@@ -423,3 +423,19 @@ fn commandes_mdio_clauses_et_adresses_par_profil() {
         assert!(phy::relancer(p, 0x9000, 0x1e1, 0x200).is_err());
     }
 }
+#[test]
+fn retour_mdio_lie_au_phy_a_la_commande_et_au_registre() {
+    use ethernet_pci::{phy, selection::Profil};
+    for (p, cmd, occupe, pret) in [
+        (Profil::AlxB0,0x0724_0000,1<<27,0),
+        (Profil::I219Tgp,0x0844_0000,0,1<<28),
+        (Profil::I82574L,0x0824_0000,0,1<<28),
+    ] {
+        assert_eq!(phy::donnee_lue(p,4,cmd|occupe|7),Ok(None));
+        assert_eq!(phy::donnee_lue(p,4,cmd|pret|7),Ok(Some(7)));
+        assert!(phy::donnee_lue(p,3,cmd|pret|7).is_err());
+        assert!(phy::donnee_lue(p,32,cmd|pret|7).is_err());
+        assert!(phy::donnee_lue(p,4,cmd|pret|(1<<30)).is_err());
+        assert!(phy::donnee_lue(p,4,u32::MAX).is_err());
+    }
+}
