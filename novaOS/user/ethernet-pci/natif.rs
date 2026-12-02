@@ -64,12 +64,12 @@ pub(super) fn executer() -> Result<()> {
         u32::from_le_bytes(m.0[12..16].try_into().unwrap()),
     )
     .map_err(|_| REFUSED)?;
-    if !matches!(lien, silicium::Lien::Actif { .. }) {
+    let silicium::Lien::Actif { mbits, duplex }=lien else {
         return Err(REFUSED);
-    }
+    };
     if config(4) == 2 {
         let lien = crate::canal::Canal::new(config(15), config(14), config(14))?;
-        return crate::commun::servir(lien, || Ok(Adaptateur::nouveau(cle, p)));
+        return crate::commun::servir(lien, || Ok(Adaptateur::nouveau(cle, p, mbits, duplex)));
     }
     let mut trame = [0u8; 60];
     trame[..6].copy_from_slice(&pair);
@@ -144,13 +144,16 @@ enum Transfert {
     Rendu,
 }
 struct Adaptateur {
+    vitesse:u16,
+    duplex:bool,
     cle: u64,
     profil: Profil,
     transfert: Transfert,
 }
 impl Adaptateur {
-    fn nouveau(cle: u64, profil: Profil) -> Self {
+    fn nouveau(cle: u64, profil: Profil, vitesse:u16, duplex:bool) -> Self {
         Self {
+            vitesse, duplex,
             cle,
             profil,
             transfert: Transfert::Libre,
@@ -158,6 +161,7 @@ impl Adaptateur {
     }
 }
 impl crate::commun::Backend for Adaptateur {
+    fn lien_ouverture(&self)->u64 {u64::from(self.vitesse)<<1 | u64::from(self.duplex)}
     fn preparer(&mut self, coupon: usize, frame: &[u8]) -> Result<()> {
         if !matches!(self.transfert, Transfert::Libre) || coupon >= crate::backend::CREDITS {
             return Err(REFUSED);
