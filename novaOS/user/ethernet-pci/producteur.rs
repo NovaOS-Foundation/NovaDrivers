@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+//! Collecteur du courtier privé, sans accès matériel implicite. La source
+//! doit rester sous la garde exclusive du gestionnaire pendant le relevé.
+//! Une réponse absente impose la quarantaine au gestionnaire.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Variante {
+    Alx,
+    Tgp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Bail {
+    pub boot: [u64; 2],
+    // Port, titulaire, canal, incarnation, époque.
+    pub ids: [u64; 5],
+    pub profil: Variante,
+    pub phy: u32,
+    pub taille: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Preuve {
+    Mac,
+    Phy,
+    Domaine,
+    IrqMasquee,
+    Drainage,
+    Purge,
+    Invalidations,
+    Pages,
+    MsiRemappe,
+}
+
+/// Réservé au producteur de confiance. Une opération non vérifiée doit
+/// renvoyer None. Ne pas déduire les complétions de la seule inactivité MAC.
+pub trait Source {
+    fn courant(&self) -> Option<Bail>;
+    fn constate(&self, b: Bail, p: Preuve) -> bool;
+    fn commande(&self) -> Option<u16>;
+    fn registre(&self, offset: u32) -> Option<u32>;
+    fn identite_phy(&self) -> Option<u32>;
+    fn anneaux_pch(&self) -> Option<u16>;
+    /// Valeurs initiale et effectivement soumise par le gestionnaire.
+    fn transition(&self, b: Bail) -> Option<[u32; 2]>;
+}
+
+fn controle(s: &impl Source, b: Bail, retrait: bool) -> Option<u16> {
+    use Preuve::*;
+    if s.courant() != Some(b)
+        || b.boot == [0; 2]
+        || b.ids.contains(&0)
+        || matches!(b.phy >> 4, 0 | 0x0fffffff)
+        || b.taille
+            < (if b.profil == Variante::Alx {
+                0x1608
+            } else {
+                0x5f08
+            })
+    {
+        return None;
+    }
+    let mut masque = 0;
+    for (p, bit) in [
+        (Mac, 1),
+        (Phy, 2),
+        (Domaine, 4),
+        (IrqMasquee, 8),
+        (Drainage, 16),
+        (Purge, 32),
+        if retrait {
+            (Invalidations, 64)
+        } else {
+            (Pages, 128)
+        },
+    ] {
+        if !s.constate(b, p) {
+            return None;
+        }
+        masque |= bit;
+    }
+    Some(masque)
+}
+
+fn mot(s: &impl Source, o: u32) -> Option<u32> {
+    s.registre(o).filter(|v| *v != u32::MAX)
+}
+fn etat(s: &impl Source, b: Bail, retrait: bool) -> Option<[u32; 10]> {
+    let preuves = controle(s, b, retrait)?;
+    let c = s.commande()?;
+    if c & 7 != 2 || s.identite_phy()? != b.phy {
+        return None;
+    }
+    let mut v = [0; 10];
+    v[0] = u32::from(c) | (u32::from(preuves) << 16);
+    v[1] = b.phy;
+    match b.profil {
+        Variante::Alx => {
+            v[2] = mot(s, 0x1604)?;
+            v[3] = mot(s, 0x15a0)?;
+            v[4] = mot(s, 0x1590)?;
+            v[5] = mot(s, 0x1480)?;
+            v[6] = mot(s, 0x1410)?;
+            if c & 0x400 != 0
+                || v[2] != 0
+                || v[3] >> 31 != 0
+                || v[4] & 32 != 0
+                || v[5] & 3 != 0
+                || v[6] & 15 != 0
+            {
+                return None;
+            }
+        }
+        Variante::Tgp => {
+            v[2] = mot(s, 0xd0)?; // IMS, sans acquitter ICR
+            v[3] = mot(s, 0x100)?;
+            v[4] = mot(s, 0x400)?;
+            v[6] = mot(s, 8)?;
+            v[7] = s.anneaux_pch()?.into();
+            v[8] = mot(s, 0xf00)?;
+            v[9] = mot(s, 0x5f04)?;
+            if v[2] != 0
+                || (v[3] | v[4]) & 2 != 0
+                || v[6] & 0x80000 != 0
+                || v[7] & 0x100 != 0
+                || v[8] & 32 == 0
+                || v[9] & 0x1000 == 0
+            {
+                return None;
+            }
+        }
+    }
+    if controle(s, b, retrait)? != preuves || s.commande()? != c {
+        return None;
+    }
+    Some(v)
+}
+
+/// Produire les deux passages sous la même garde avant de livrer le premier.
+pub fn repos(s: &impl Source, b: Bail, retrait: bool) -> Option<[[u8; 100]; 2]> {
+    let v = etat(s, b, retrait)?;
+    if etat(s, b, retrait)? != v {
+        return None;
+    }
+    let mut paire = [[0; 100]; 2];
+    for (i, r) in paire.iter_mut().enumerate() {
+        r[..4].copy_from_slice(&[
+            1,
+            retrait as u8,
+            i as u8,
+            if b.profil == Variante::Alx { 1 } else { 2 },
+        ]);
+        for (dst, id) in r[4..60]
+            .chunks_exact_mut(8)
+            .zip(b.boot.into_iter().chain(b.ids))
+        {
+            dst.copy_from_slice(&id.to_le_bytes());
+        }
+        for (dst, x) in r[60..].chunks_exact_mut(4).zip(v) {
+            dst.copy_from_slice(&x.to_le_bytes());
+        }
+    }
+    Some(paire)
+}
+
+/// Route 2 uniquement (MSI remappé du modèle). La transition appartient
+/// à la même incarnation. Ce collecteur ne la provoque jamais.
+pub fn entree_msi(s: &impl Source, b: Bail) -> Option<[u8; 37]> {
+    let v = etat(s, b, false)?;
+    if !s.constate(b, Preuve::MsiRemappe) {
+        return None;
+    }
+    let [a, z] = s.transition(b)?;
+    if etat(s, b, false)? != v
+        || s.transition(b)? != [a, z]
+        || !s.constate(b, Preuve::MsiRemappe)
+        || s.courant() != Some(b)
+    {
+        return None;
+    }
+    match b.profil {
+        Variante::Alx if a <= 65535 && z == a & !0x400 && z == v[0] & 65535 => {}
+        Variante::Tgp if a & 32 == 0 && z == a | 32 && z == v[8] => {}
+        _ => return None,
+    }
+    let mut r = [0; 37];
+    r[0] = 2;
+    r[1..5].copy_from_slice(&b.taille.to_le_bytes());
+    r[5..7].copy_from_slice(&(v[0] as u16).to_le_bytes());
+    r[7] = 2;
+    r[8] = 1;
+    for (dst, x) in r[9..]
+        .chunks_exact_mut(4)
+        .zip([b.phy, b.phy, b.phy, v[8], v[9], a, z])
+    {
+        dst.copy_from_slice(&x.to_le_bytes());
+    }
+    Some(r)
+}

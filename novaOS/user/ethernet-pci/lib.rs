@@ -9,3 +9,4 @@ pub mod registres;
 pub mod selection;
 pub mod silicium;
 pub mod variante;
+pub mod producteur;

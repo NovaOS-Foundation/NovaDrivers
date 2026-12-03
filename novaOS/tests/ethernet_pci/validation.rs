@@ -515,3 +515,92 @@ fn retour_mdio_lie_au_phy_a_la_commande_et_au_registre() {
         assert!(phy::donnee_lue(p, 4, u32::MAX).is_err());
     }
 }
+
+#[test]
+fn production_double_privee_et_perte_de_preuve() {
+    use core::cell::Cell;
+    use ethernet_pci::producteur::*;
+    struct SourceTest(Bail, Option<Preuve>, Cell<usize>, usize);
+    impl Source for SourceTest {
+        fn courant(&self) -> Option<Bail> {
+            Some(self.0)
+        }
+        fn constate(&self, b: Bail, p: Preuve) -> bool {
+            b == self.0 && self.1 != Some(p)
+        }
+        fn commande(&self) -> Option<u16> {
+            Some(2)
+        }
+        fn identite_phy(&self) -> Option<u32> {
+            Some(self.0.phy)
+        }
+        fn anneaux_pch(&self) -> Option<u16> {
+            Some(0)
+        }
+        fn transition(&self, _: Bail) -> Option<[u32; 2]> {
+            Some(if self.0.profil == Variante::Alx {
+                [0x402, 2]
+            } else {
+                [0, 32]
+            })
+        }
+        fn registre(&self, o: u32) -> Option<u32> {
+            let i = self.2.get();
+            self.2.set(i + 1);
+            if i == self.3 {
+                return None;
+            }
+            match (self.0.profil, o) {
+                (Variante::Alx, 0x1604 | 0x15a0 | 0x1590 | 0x1480 | 0x1410)
+                | (Variante::Tgp, 0xd0 | 0x100 | 0x400 | 8) => Some(0),
+                (Variante::Tgp, 0xf00) => Some(32),
+                (Variante::Tgp, 0x5f04) => Some(4096),
+                _ => None,
+            }
+        }
+    }
+    let b = bail();
+    for (profil, p, n) in [
+        (Variante::Alx, Profil::AlxB0, 5),
+        (Variante::Tgp, Profil::I219Tgp, 6),
+    ] {
+        let x = Bail {
+            boot: [
+                u64::from_le_bytes(b.boot[..8].try_into().unwrap()),
+                u64::from_le_bytes(b.boot[8..].try_into().unwrap()),
+            ],
+            ids: [b.port, b.owner, b.channel, b.incarnation, b.epoch],
+            profil,
+            phy: 0x12345001,
+            taille: 0x20000,
+        };
+        let s = |p, i| SourceTest(x, p, Cell::new(0), i);
+        assert!(entree_msi(&s(None, 99), x).is_some());
+        assert!(entree_msi(&s(Some(Preuve::MsiRemappe), 99), x).is_none());
+        for fin in [false, true] {
+            let r = repos(&s(None, 99), x, fin).unwrap();
+            ethernet_pci::variante::confirmer_repos(p, b, x.phy, fin, [&r[0], &r[1]]).unwrap();
+            for preuve in [
+                Preuve::Mac,
+                Preuve::Phy,
+                Preuve::Domaine,
+                Preuve::IrqMasquee,
+                Preuve::Drainage,
+                Preuve::Purge,
+                if fin {
+                    Preuve::Invalidations
+                } else {
+                    Preuve::Pages
+                },
+            ] {
+                assert!(repos(&s(Some(preuve), 99), x, fin).is_none());
+            }
+            for i in 0..2 * n {
+                assert!(repos(&s(None, i), x, fin).is_none());
+            }
+            let mut autre = x;
+            autre.ids[4] += 1;
+            assert!(repos(&s(None, 99), autre, fin).is_none());
+        }
+    }
+}
