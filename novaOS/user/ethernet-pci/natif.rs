@@ -9,9 +9,9 @@ use ethernet_pci::{
 #[path = "../../abi/generated/block.rs"]
 mod portail;
 #[repr(C, align(8))]
-struct Message([u8; 128]);
-fn rpc(cle: u64, m: &mut Message) -> Result<()> {
-    let r = call(portail::PORTAL, cle, m.0.as_mut_ptr() as u64, 128);
+struct Message<const N: usize = 128>([u8; N]);
+fn rpc<const N: usize>(cle: u64, m: &mut Message<N>) -> Result<()> {
+    let r = call(portail::PORTAL, cle, m.0.as_mut_ptr() as u64, N as u64);
     if r.status != OK {
         return Err(r.status);
     }
@@ -64,10 +64,10 @@ pub(super) fn executer() -> Result<()> {
         u32::from_le_bytes(m.0[12..16].try_into().unwrap()),
     )
     .map_err(|_| REFUSED)?;
-    let silicium::Lien::Actif { mbits, duplex }=lien else {
+    let silicium::Lien::Actif { mbits, duplex } = lien else {
         return Err(REFUSED);
     };
-    if config(4) == 2 {
+    if matches!(config(4), 2 | 3) {
         let lien = crate::canal::Canal::new(config(15), config(14), config(14))?;
         return crate::commun::servir(lien, || Ok(Adaptateur::nouveau(cle, p, mbits, duplex)));
     }
@@ -97,12 +97,22 @@ pub(super) fn executer() -> Result<()> {
     fermer(cle)
 }
 
-fn soumettre(cle: u64, p: Profil, trame: &[u8; 60]) -> Result<()> {
-    let mut m = Message([0; 128]);
+fn soumettre(cle: u64, p: Profil, trame: &[u8]) -> Result<()> {
+    if config(4) == 3 {
+        envoyer::<1560>(cle, p, trame)
+    } else {
+        envoyer::<128>(cle, p, trame)
+    }
+}
+fn envoyer<const N: usize>(cle: u64, p: Profil, trame: &[u8]) -> Result<()> {
+    if !(60..=1514).contains(&trame.len()) || trame.len() + 40 > N {
+        return Err(REFUSED);
+    }
+    let mut m = Message([0; N]);
     m.0[0] = 2;
-    m.0[8..24].copy_from_slice(&silicium::decrire_tx(p, 0x3000, 60));
+    m.0[8..24].copy_from_slice(&silicium::decrire_tx(p, 0x3000, trame.len() as u16));
     m.0[24..40].copy_from_slice(&silicium::decrire_rx(0x4000));
-    m.0[40..100].copy_from_slice(trame);
+    m.0[40..40 + trame.len()].copy_from_slice(trame);
     // Le courtier doit refuser un descripteur dirigé hors du bail avant BME.
     m.0[10] = 1;
     if rpc(cle, &mut m) != Err(DENIED) {
@@ -114,14 +124,26 @@ fn soumettre(cle: u64, p: Profil, trame: &[u8; 60]) -> Result<()> {
 }
 
 fn collecter(cle: u64, p: Profil) -> Result<[u8; 60]> {
-    let mut m = Message([0; 128]);
+    let mut dst = [0; 60];
+    if recevoir::<128>(cle, p, &mut dst)? != 60 {
+        return Err(REFUSED);
+    }
+    Ok(dst)
+}
+fn recevoir<const N: usize>(cle: u64, p: Profil, dst: &mut [u8]) -> Result<usize> {
+    let mut m = Message([0; N]);
     m.0[0] = 3;
     rpc(cle, &mut m)?;
     let desc = m.0[24..40].try_into().unwrap();
-    if silicium::retour_rx(p, 0, desc) != Ok(Rx::Trame(60)) || m.0[20] & 1 == 0 {
+    let Ok(Rx::Trame(n)) = silicium::retour_rx(p, 0, desc) else {
+        return Err(REFUSED);
+    };
+    let n = usize::from(n);
+    if n > dst.len() || 40 + n > N || m.0[20] & 1 == 0 {
         return Err(REFUSED);
     }
-    Ok(m.0[40..100].try_into().unwrap())
+    dst[..n].copy_from_slice(&m.0[40..40 + n]);
+    Ok(n)
 }
 
 fn fermer(cle: u64) -> Result<()> {
@@ -138,45 +160,56 @@ fn fermer(cle: u64) -> Result<()> {
 // La confirmation visible du coupon exige les DD matériels des deux anneaux.
 enum Transfert {
     Libre,
-    Prepare(usize, [u8; 60]),
+    Prepare(usize, usize),
     EnVol(usize),
-    Recu([u8; 60]),
+    Recu(usize),
     Rendu,
 }
 struct Adaptateur {
-    vitesse:u16,
-    duplex:bool,
+    tampon: [u8; crate::canal::FRAME],
+    vitesse: u16,
+    duplex: bool,
     cle: u64,
     profil: Profil,
     transfert: Transfert,
 }
 impl Adaptateur {
-    fn nouveau(cle: u64, profil: Profil, vitesse:u16, duplex:bool) -> Self {
+    fn nouveau(cle: u64, profil: Profil, vitesse: u16, duplex: bool) -> Self {
         Self {
-            vitesse, duplex,
+            vitesse,
+            duplex,
             cle,
             profil,
             transfert: Transfert::Libre,
+            tampon: [0; crate::canal::FRAME],
         }
     }
 }
 impl crate::commun::Backend for Adaptateur {
-    fn lien_ouverture(&self)->u64 {u64::from(self.vitesse)<<1 | u64::from(self.duplex)}
+    fn lien_ouverture(&self) -> u64 {
+        u64::from(self.vitesse) << 1 | u64::from(self.duplex)
+    }
     fn preparer(&mut self, coupon: usize, frame: &[u8]) -> Result<()> {
-        if !matches!(self.transfert, Transfert::Libre) || coupon >= crate::backend::CREDITS {
+        let libre = matches!(self.transfert, Transfert::Libre)
+            || (config(4) == 3 && matches!(self.transfert, Transfert::Rendu));
+        if !libre || coupon >= crate::backend::CREDITS {
             return Err(REFUSED);
         }
-        self.transfert = Transfert::Prepare(coupon, frame.try_into().map_err(|_| REFUSED)?);
+        self.tampon
+            .get_mut(..frame.len())
+            .ok_or(REFUSED)?
+            .copy_from_slice(frame);
+        self.transfert = Transfert::Prepare(coupon, frame.len());
         Ok(())
     }
     fn publier(&mut self, n: usize) -> Result<()> {
-        let Transfert::Prepare(coupon, frame) = self.transfert else {
+        let Transfert::Prepare(coupon, taille) = self.transfert else {
             return Err(REFUSED);
         };
         if n != 1 {
             return Err(REFUSED);
         }
-        soumettre(self.cle, self.profil, &frame)?;
+        soumettre(self.cle, self.profil, &self.tampon[..taille])?;
         self.transfert = Transfert::EnVol(coupon);
         Ok(())
     }
@@ -187,16 +220,21 @@ impl crate::commun::Backend for Adaptateur {
         let Transfert::EnVol(coupon) = self.transfert else {
             return Ok(0);
         };
-        self.transfert = Transfert::Recu(collecter(self.cle, self.profil)?);
+        let taille = if config(4) == 3 {
+            recevoir::<1560>(self.cle, self.profil, &mut self.tampon)?
+        } else {
+            recevoir::<128>(self.cle, self.profil, &mut self.tampon)?
+        };
+        self.transfert = Transfert::Recu(taille);
         Ok(1 << coupon)
     }
     fn recevoir(&mut self, dst: &mut [u8; crate::canal::FRAME]) -> Result<Option<usize>> {
-        let Transfert::Recu(frame) = self.transfert else {
+        let Transfert::Recu(taille) = self.transfert else {
             return Ok(None);
         };
-        dst[..60].copy_from_slice(&frame);
+        dst[..taille].copy_from_slice(&self.tampon[..taille]);
         self.transfert = Transfert::Rendu;
-        Ok(Some(60))
+        Ok(Some(taille))
     }
     fn fermer(self) -> Result<()> {
         if !matches!(self.transfert, Transfert::Rendu) {

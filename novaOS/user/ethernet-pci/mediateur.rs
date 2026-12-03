@@ -55,6 +55,7 @@ pub struct Adaptateur {
     nombre: usize,
     a_notifier: u8,
     lien_initial: ethernet_pci::silicium::Lien,
+    phy: u32,
 }
 
 impl Adaptateur {
@@ -82,13 +83,15 @@ impl Adaptateur {
             nombre: 0,
             a_notifier: 0,
             lien_initial: ethernet_pci::silicium::Lien::Coupe,
+            phy: 0,
         };
         let v = lire(c, 14)?;
         let b = &v.payload[..v.len as usize];
         let transition = match (profil, b) {
             (Profil::I82574L, [1, ..]) if b.len() == 29 => None,
-            (Profil::I219Tgp | Profil::AlxB0, [2, ..]) if b.len() == 37 =>
-                Some([crate::dword(&b[29..]), crate::dword(&b[33..])]),
+            (Profil::I219Tgp | Profil::AlxB0, [2, ..]) if b.len() == 37 => {
+                Some([crate::dword(&b[29..]), crate::dword(&b[33..])])
+            }
             _ => return Err(REFUSED),
         };
         require(b[8] <= 1)?;
@@ -114,6 +117,8 @@ impl Adaptateur {
             },
         )
         .map_err(|_| REFUSED)?;
+        a.phy = crate::dword(&b[9..]);
+        a.confirmer_repos(false)?;
         let mut etape = 0;
         while let Some(w) =
             a.p.configuration_anneaux(bail, etape)
@@ -173,6 +178,28 @@ impl Adaptateur {
         commande(c, &[13])?;
         a.lire_lien(2)?;
         Ok(a)
+    }
+
+    fn confirmer_repos(&self, retrait: bool) -> Result<()> {
+        if self.profil == Profil::I82574L {
+            return Ok(());
+        }
+        let lire = |tour| -> Result<[u8; 128]> {
+            self.c.envoyer(NIC, &[18, 1, retrait as u8, tour])?;
+            let r = self.c.recevoir(NIC)?;
+            require(r.len == 100)?;
+            Ok(r.payload)
+        };
+        let a = lire(0)?;
+        let b = lire(1)?;
+        ethernet_pci::variante::confirmer_repos(
+            self.profil,
+            self.bail,
+            self.phy,
+            retrait,
+            [&a[..100], &b[..100]],
+        )
+        .map_err(|_| REFUSED)
     }
 
     fn lire_lien(&mut self, operation: u8) -> Result<()> {
@@ -345,7 +372,7 @@ impl Backend for Adaptateur {
     }
     fn fermer(mut self) -> Result<()> {
         let etat = self.p.retirer(self.bail).map_err(|_| REFUSED)?;
-        let incertain = etat == ethernet_pci::port::Etat::Quarantaine;
+        let mut incertain = etat == ethernet_pci::port::Etat::Quarantaine;
         let mut etape = 0;
         while let Some(w) = registres::arret(self.profil, etape) {
             let mut m = [0; 12];
@@ -357,9 +384,12 @@ impl Backend for Adaptateur {
             commande(self.c, &m)?;
             etape += 1;
         }
+        let confirmation = self.confirmer_repos(true);
+        incertain |= confirmation.is_err();
         // La réponse clôt les entrées CPU. Seul le gestionnaire peut rendre les pages.
         self.c.envoyer(NIC, &[9, u8::from(incertain)])?;
         let r = self.c.recevoir(NIC)?;
-        require(r.len == 2 && r.payload[..2] == [0, u8::from(incertain)])
+        require(r.len == 2 && r.payload[..2] == [0, u8::from(incertain)])?;
+        confirmation
     }
 }

@@ -64,8 +64,10 @@ pub fn examiner(p: Profil, o: &Observations) -> Result<(), Erreur> {
         (Profil::AlxB0, Some([avant, ecrit])) => {
             // Refuser tout changement de décodage, BME ou autre fonction. Le
             // courtier doit avoir masqué les sources avant de rendre INTx livrable.
-            if avant > u32::from(u16::MAX) || ecrit != avant & !0x400
-                || ecrit != u32::from(o.commande_pci) {
+            if avant > u32::from(u16::MAX)
+                || ecrit != avant & !0x400
+                || ecrit != u32::from(o.commande_pci)
+            {
                 return Err(Erreur::Etat);
             }
         }
@@ -100,4 +102,100 @@ pub fn repos_avant_reset(
     } else {
         Err(Erreur::Quarantaine)
     }
+}
+
+/// Contrat du canal privé seulement. Le gestionnaire garde les pages tant
+/// qu'il n'a pas lui-même vérifié les invalidations et reçu la clôture.
+pub const MAC_EXCLUSIF: u16 = 1;
+pub const PHY_EXCLUSIF: u16 = 2;
+pub const DOMAINE_DEDIE: u16 = 4;
+pub const IRQ_DEDIEE_MASQUEE: u16 = 8;
+pub const TRANSACTIONS_DRAINEES: u16 = 16;
+pub const IRQ_PURGEE: u16 = 32;
+pub const TRADUCTIONS_INVALIDEES: u16 = 64;
+pub const PAGES_BORNEES: u16 = 128;
+
+/// Deux réponses consécutives à [18, version, retrait, passage], sur le
+/// canal exclusif du bail. Les registres complètent les preuves du courtier.
+pub fn confirmer_repos(
+    profil: Profil,
+    bail: ethernet_v1::Binding,
+    phy: u32,
+    retrait: bool,
+    lectures: [&[u8]; 2],
+) -> Result<(), Erreur> {
+    let variante = match profil {
+        Profil::AlxB0 => 1,
+        Profil::I219Tgp => 2,
+        Profil::I82574L => return Err(Erreur::Etat),
+    };
+    let commun = MAC_EXCLUSIF
+        | PHY_EXCLUSIF
+        | DOMAINE_DEDIE
+        | IRQ_DEDIEE_MASQUEE
+        | TRANSACTIONS_DRAINEES
+        | IRQ_PURGEE;
+    let requis = commun
+        | if retrait {
+            TRADUCTIONS_INVALIDEES
+        } else {
+            PAGES_BORNEES
+        };
+    for (i, b) in lectures.into_iter().enumerate() {
+        if b.len() != 100
+            || b[..4] != [1, retrait as u8, i as u8, variante]
+            || b[4..20] != bail.boot
+            || bail.boot == [0; 16]
+            || b[3..] != lectures[0][3..]
+        {
+            return Err(Erreur::Quarantaine);
+        }
+        for (octets, id) in b[20..60].chunks_exact(8).zip([
+            bail.port,
+            bail.owner,
+            bail.channel,
+            bail.incarnation,
+            bail.epoch,
+        ]) {
+            if id == 0 || octets != id.to_le_bytes() {
+                return Err(Erreur::Quarantaine);
+            }
+        }
+        let mot = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        // PCI Command, preuves, PHY, masque effectif, RX, TX, MAC,
+        // état d'activité, état PCH, EXTCNF_CTRL et FFLT_DBG.
+        if mot(60) & 7 != 2
+            || mot(60) >> 16 != u32::from(requis)
+            || matches!(phy >> 4, 0 | 0x0fff_ffff)
+            || mot(64) != phy
+            || mot(68) != 0
+        {
+            return Err(Erreur::Quarantaine);
+        }
+        let pch = if profil == Profil::AlxB0 {
+            if mot(72) & (1 << 31) != 0
+                || mot(76) & (1 << 5) != 0
+                || mot(80) & 3 != 0
+                || b[88..] != [0; 12]
+            {
+                return Err(Erreur::Quarantaine);
+            }
+            None
+        } else {
+            // Lire IMS, et non le registre de commande IMC.
+            if (mot(72) | mot(76)) & 2 != 0
+                || mot(80) != 0
+                || mot(88) > 0xffff
+                || mot(92) == u32::MAX
+                || mot(92) & 0x20 == 0
+                || mot(96) == u32::MAX
+                || mot(96) & 0x1000 == 0
+            {
+                return Err(Erreur::Quarantaine);
+            }
+            Some(mot(88) as u16)
+        };
+        repos_avant_reset(profil, mot(84), pch)?;
+    }
+    Ok(())
 }

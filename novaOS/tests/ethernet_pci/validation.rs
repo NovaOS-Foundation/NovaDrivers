@@ -11,6 +11,65 @@ use support::*;
 const PROFILS: [Profil; 3] = [Profil::AlxB0, Profil::I219Tgp, Profil::I82574L];
 
 #[test]
+fn remise_et_retrait_lies_au_bail() {
+    use ethernet_pci::variante::confirmer_repos;
+    let b = bail();
+    for p in [Profil::AlxB0, Profil::I219Tgp] {
+        for retrait in [false, true] {
+            let alx = p == Profil::AlxB0;
+            let mut r = [0u8; 100];
+            r[..4].copy_from_slice(&[1, retrait as u8, 0, if alx { 1 } else { 2 }]);
+            r[4..20].copy_from_slice(&b.boot);
+            for (o, v) in r[20..60].chunks_exact_mut(8).zip([
+                b.port,
+                b.owner,
+                b.channel,
+                b.incarnation,
+                b.epoch,
+            ]) {
+                o.copy_from_slice(&v.to_le_bytes());
+            }
+            r[60] = 2;
+            r[62] = if retrait { 127 } else { 191 };
+            r[65] = 1;
+            if !alx {
+                r[92] = 32;
+                r[97] = 16;
+            }
+            let stable = |a: &[u8; 100]| {
+                let mut second = *a;
+                second[2] = 1;
+                confirmer_repos(p, b, 256, retrait, [a, &second])
+            };
+            assert!(stable(&r).is_ok());
+            assert!(confirmer_repos(p, b, 256, retrait, [&r, &r]).is_err());
+            assert!(confirmer_repos(p, b, 256, retrait, [&r, &[]]).is_err());
+            for (off, bit) in [
+                (1, 1),
+                (3, 1),
+                (4, 1),
+                (28, 1),
+                (52, 1),
+                (60, 4),
+                (62, 16),
+                (62, 32),
+                (62, 64),
+                (65, 1),
+                (68, 1),
+                if alx { (75, 128) } else { (72, 2) },
+                if alx { (76, 32) } else { (76, 2) },
+                if alx { (84, 1) } else { (89, 1) },
+                if alx { (80, 1) } else { (92, 32) },
+            ] {
+                let mut mauvais = r;
+                mauvais[off] ^= bit;
+                assert!(stable(&mauvais).is_err(), "{off}");
+            }
+        }
+    }
+}
+
+#[test]
 fn identites_et_variantes() {
     let mut reconnus = 0;
     let mut profils = 0;
@@ -444,15 +503,15 @@ fn commandes_mdio_clauses_et_adresses_par_profil() {
 fn retour_mdio_lie_au_phy_a_la_commande_et_au_registre() {
     use ethernet_pci::{phy, selection::Profil};
     for (p, cmd, occupe, pret) in [
-        (Profil::AlxB0,0x0724_0000,1<<27,0),
-        (Profil::I219Tgp,0x0844_0000,0,1<<28),
-        (Profil::I82574L,0x0824_0000,0,1<<28),
+        (Profil::AlxB0, 0x0724_0000, 1 << 27, 0),
+        (Profil::I219Tgp, 0x0844_0000, 0, 1 << 28),
+        (Profil::I82574L, 0x0824_0000, 0, 1 << 28),
     ] {
-        assert_eq!(phy::donnee_lue(p,4,cmd|occupe|7),Ok(None));
-        assert_eq!(phy::donnee_lue(p,4,cmd|pret|7),Ok(Some(7)));
-        assert!(phy::donnee_lue(p,3,cmd|pret|7).is_err());
-        assert!(phy::donnee_lue(p,32,cmd|pret|7).is_err());
-        assert!(phy::donnee_lue(p,4,cmd|pret|(1<<30)).is_err());
-        assert!(phy::donnee_lue(p,4,u32::MAX).is_err());
+        assert_eq!(phy::donnee_lue(p, 4, cmd | occupe | 7), Ok(None));
+        assert_eq!(phy::donnee_lue(p, 4, cmd | pret | 7), Ok(Some(7)));
+        assert!(phy::donnee_lue(p, 3, cmd | pret | 7).is_err());
+        assert!(phy::donnee_lue(p, 32, cmd | pret | 7).is_err());
+        assert!(phy::donnee_lue(p, 4, cmd | pret | (1 << 30)).is_err());
+        assert!(phy::donnee_lue(p, 4, u32::MAX).is_err());
     }
 }
