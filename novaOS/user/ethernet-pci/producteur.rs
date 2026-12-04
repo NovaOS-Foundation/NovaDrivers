@@ -34,6 +34,14 @@ pub enum Preuve {
 /// Réservé au producteur de confiance. Une opération non vérifiée doit
 /// renvoyer None. Ne pas déduire les complétions de la seule inactivité MAC.
 pub trait Source {
+    /// Séquence du gestionnaire liée au bail. Impaire pendant toute
+    /// mutation, paire et non nulle au repos. Avancer aussi en cas de
+    /// retrait suivi d'un retour à l'identique. Ne jamais recycler une
+    /// séquence dans une incarnation. Refuser à épuisement ou sans suivi.
+    /// Couvre le titre BAR, le PHY, les pages, la route IRQ et le domaine.
+    fn sequence(&self, _b: Bail) -> Option<u64> {
+        None
+    }
     fn courant(&self) -> Option<Bail>;
     fn constate(&self, b: Bail, p: Preuve) -> bool;
     fn commande(&self) -> Option<u16>;
@@ -42,6 +50,13 @@ pub trait Source {
     fn anneaux_pch(&self) -> Option<u16>;
     /// Valeurs initiale et effectivement soumise par le gestionnaire.
     fn transition(&self, b: Bail) -> Option<[u32; 2]>;
+}
+
+fn debut(s: &impl Source, b: Bail) -> Option<u64> {
+    if s.courant() != Some(b) {
+        return None;
+    }
+    s.sequence(b).filter(|x| *x != 0 && x & 1 == 0)
 }
 
 fn controle(s: &impl Source, b: Bail, retrait: bool) -> Option<u16> {
@@ -143,6 +158,7 @@ fn etat(s: &impl Source, b: Bail, retrait: bool) -> Option<[u32; 10]> {
 
 /// Produire les deux passages sous la même garde avant de livrer le premier.
 pub fn repos(s: &impl Source, b: Bail, retrait: bool) -> Option<[[u8; 100]; 2]> {
+    let garde = debut(s, b)?;
     let v = etat(s, b, retrait)?;
     if etat(s, b, retrait)? != v {
         return None;
@@ -165,12 +181,13 @@ pub fn repos(s: &impl Source, b: Bail, retrait: bool) -> Option<[[u8; 100]; 2]> 
             dst.copy_from_slice(&x.to_le_bytes());
         }
     }
-    Some(paire)
+    (debut(s, b)? == garde).then_some(paire)
 }
 
 /// Route 2 uniquement (MSI remappé du modèle). La transition appartient
 /// à la même incarnation. Ce collecteur ne la provoque jamais.
 pub fn entree_msi(s: &impl Source, b: Bail) -> Option<[u8; 37]> {
+    let garde = debut(s, b)?;
     let v = etat(s, b, false)?;
     if !s.constate(b, Preuve::MsiRemappe) {
         return None;
@@ -184,7 +201,7 @@ pub fn entree_msi(s: &impl Source, b: Bail) -> Option<[u8; 37]> {
         return None;
     }
     match b.profil {
-        Variante::Alx if a <= 65535 && z == a & !0x400 && z == v[0] & 65535 => {}
+        Variante::Alx if a <= 65535 && a & 0x400 != 0 && z == a & !0x400 && z == v[0] & 65535 => {}
         Variante::Tgp if a & 32 == 0 && z == a | 32 && z == v[8] => {}
         _ => return None,
     }
@@ -200,13 +217,14 @@ pub fn entree_msi(s: &impl Source, b: Bail) -> Option<[u8; 37]> {
     {
         dst.copy_from_slice(&x.to_le_bytes());
     }
-    Some(r)
+    (debut(s, b)? == garde).then_some(r)
 }
 
 /// Réunir les deux preuves sous la même garde. Aucune émission partielle
 /// si les lectures du repos et de la route donnent des valeurs incompatibles.
-/// La garde exclusive reste indispensable (un retour A-B-A est invisible).
+/// La garde exclusive et le suivi des mutations restent indispensables.
 pub fn remise(s: &impl Source, b: Bail) -> Option<([[u8; 100]; 2], [u8; 37])> {
+    let garde = debut(s, b)?;
     let avant = repos(s, b, false)?;
     let route = entree_msi(s, b)?;
     let apres = repos(s, b, false)?;
@@ -224,5 +242,5 @@ pub fn remise(s: &impl Source, b: Bail) -> Option<([[u8; 100]; 2], [u8; 37])> {
     {
         return None;
     }
-    Some((avant, route))
+    (debut(s, b)? == garde).then_some((avant, route))
 }

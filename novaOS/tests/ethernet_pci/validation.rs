@@ -531,6 +531,9 @@ fn production_double_privee_et_perte_de_preuve() {
         }
     }
     impl Source for Coupure {
+        fn sequence(&self,b:Bail)->Option<u64>{
+            if self.suivant(){self.0.sequence(b)} else {None}
+        }
         fn courant(&self) -> Option<Bail> {
             let mut b = self.0.courant()?;
             if !self.suivant() {
@@ -567,6 +570,14 @@ fn production_double_privee_et_perte_de_preuve() {
     }
     struct SourceTest(Bail, Option<Preuve>, Cell<usize>, usize);
     impl Source for SourceTest {
+        fn sequence(&self,b:Bail)->Option<u64>{
+            if b!=self.0 {return None;}
+            // Les deux paires de relevés peuvent être identiques malgré
+            // un retrait puis une réattribution entre repos et route.
+            Some(match self.3 {
+                1001=>0,1002=>3,1003 if self.2.get()>=10=>4,_=>2
+            })
+        }
         fn courant(&self) -> Option<Bail> {
             Some(self.0)
         }
@@ -583,6 +594,9 @@ fn production_double_privee_et_perte_de_preuve() {
             Some(0)
         }
         fn transition(&self, _: Bail) -> Option<[u32; 2]> {
+            if self.3 == 1004 {
+                return Some(if self.0.profil == Variante::Alx { [2,2] } else { [32,32] });
+            }
             Some(if self.0.profil == Variante::Alx {
                 [0x402, 2]
             } else {
@@ -640,6 +654,9 @@ fn production_double_privee_et_perte_de_preuve() {
                     "chemin {chemin}, observation {i}"
                 );
             }
+        }
+        for defaut in [1001,1002,1003,1004] {
+            assert!(remise(&s(None,defaut),x).is_none());
         }
         let (paire, route) = remise(&s(None, usize::MAX), x).unwrap();
         ethernet_pci::variante::confirmer_repos(p, b, x.phy, false, [&paire[0], &paire[1]])
