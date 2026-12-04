@@ -129,7 +129,13 @@ fn etat(s: &impl Source, b: Bail, retrait: bool) -> Option<[u32; 10]> {
             }
         }
     }
-    if controle(s, b, retrait)? != preuves || s.commande()? != c {
+    // Les dernières observations appartiennent encore à la même
+    // incarnation. Le producteur doit détenir la garde sur tout l'intervalle.
+    if controle(s, b, retrait)? != preuves
+        || s.commande()? != c
+        || s.identite_phy()? != b.phy
+        || s.courant() != Some(b)
+    {
         return None;
     }
     Some(v)

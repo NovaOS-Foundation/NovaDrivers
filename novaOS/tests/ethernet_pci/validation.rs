@@ -520,6 +520,51 @@ fn retour_mdio_lie_au_phy_a_la_commande_et_au_registre() {
 fn production_double_privee_et_perte_de_preuve() {
     use core::cell::Cell;
     use ethernet_pci::producteur::*;
+    // Retirer une observation à chaque frontière du vrai producteur,
+    // y compris le dernier contrôle de l'incarnation avant restitution.
+    struct Coupure(SourceTest, Cell<usize>, usize);
+    impl Coupure {
+        fn suivant(&self) -> bool {
+            let i = self.1.get();
+            self.1.set(i + 1);
+            i != self.2
+        }
+    }
+    impl Source for Coupure {
+        fn courant(&self) -> Option<Bail> {
+            let mut b = self.0.courant()?;
+            if !self.suivant() {
+                b.ids[3] += 1;
+            }
+            Some(b)
+        }
+        fn constate(&self, b: Bail, p: Preuve) -> bool {
+            self.suivant() && self.0.constate(b, p)
+        }
+        fn commande(&self) -> Option<u16> {
+            self.suivant().then_some(2)
+        }
+        fn registre(&self, o: u32) -> Option<u32> {
+            if self.suivant() {
+                self.0.registre(o)
+            } else {
+                Some(u32::MAX)
+            }
+        }
+        fn identite_phy(&self) -> Option<u32> {
+            self.suivant().then_some(self.0.0.phy)
+        }
+        fn anneaux_pch(&self) -> Option<u16> {
+            self.suivant().then_some(0)
+        }
+        fn transition(&self, b: Bail) -> Option<[u32; 2]> {
+            if self.suivant() {
+                self.0.transition(b)
+            } else {
+                Some([0, u32::MAX])
+            }
+        }
+    }
     struct SourceTest(Bail, Option<Preuve>, Cell<usize>, usize);
     impl Source for SourceTest {
         fn courant(&self) -> Option<Bail> {
@@ -575,6 +620,25 @@ fn production_double_privee_et_perte_de_preuve() {
             taille: 0x20000,
         };
         let s = |p, i| SourceTest(x, p, Cell::new(0), i);
+        for chemin in 0..3 {
+            let produire = |src: &Coupure| {
+                if chemin == 2 {
+                    entree_msi(src, x).is_some()
+                } else {
+                    repos(src, x, chemin == 1).is_some()
+                }
+            };
+            let temoins = Coupure(s(None, 99), Cell::new(0), usize::MAX);
+            assert!(produire(&temoins));
+            let total = temoins.1.get();
+            assert!(total > 2 * n);
+            for i in 0..total {
+                assert!(
+                    !produire(&Coupure(s(None, 99), Cell::new(0), i)),
+                    "chemin {chemin}, observation {i}"
+                );
+            }
+        }
         assert!(entree_msi(&s(None, 99), x).is_some());
         assert!(entree_msi(&s(Some(Preuve::MsiRemappe), 99), x).is_none());
         for fin in [false, true] {

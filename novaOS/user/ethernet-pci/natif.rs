@@ -186,6 +186,10 @@ impl Adaptateur {
     }
 }
 impl crate::commun::Backend for Adaptateur {
+    // Un seul crédit physique. Ne pas réarmer lors de la restitution du lot.
+    fn maximum_rx(&self) -> usize {
+        1
+    }
     fn lien_ouverture(&self) -> u64 {
         u64::from(self.vitesse) << 1 | u64::from(self.duplex)
     }
@@ -220,15 +224,40 @@ impl crate::commun::Backend for Adaptateur {
         let Transfert::EnVol(coupon) = self.transfert else {
             return Ok(0);
         };
-        let taille = if config(4) == 3 {
-            recevoir::<1560>(self.cle, self.profil, &mut self.tampon)?
+        if config(4) == 3 {
+            let mut m = Message([0; 1560]);
+            m.0[0] = 3;
+            rpc(self.cle, &mut m)?;
+            if m.0[20] & 15 != 1 {
+                return Err(REFUSED);
+            }
+            self.transfert = Transfert::Rendu;
         } else {
-            recevoir::<128>(self.cle, self.profil, &mut self.tampon)?
-        };
-        self.transfert = Transfert::Recu(taille);
+            let taille = recevoir::<128>(self.cle, self.profil, &mut self.tampon)?;
+            self.transfert = Transfert::Recu(taille);
+        }
         Ok(1 << coupon)
     }
     fn recevoir(&mut self, dst: &mut [u8; crate::canal::FRAME]) -> Result<Option<usize>> {
+        if config(4) == 3 {
+            let mut m = Message([0; 1560]);
+            m.0[0] = 6;
+            rpc(self.cle, &mut m)?;
+            if m.0 == [0; 1560] {
+                return Ok(None);
+            }
+            let Ok(Rx::Trame(n)) =
+                silicium::retour_rx(self.profil, 0, m.0[24..40].try_into().unwrap())
+            else {
+                return Err(REFUSED);
+            };
+            let n = usize::from(n);
+            if n > dst.len() || 40 + n > m.0.len() {
+                return Err(REFUSED);
+            }
+            dst[..n].copy_from_slice(&m.0[40..40 + n]);
+            return Ok(Some(n));
+        }
         let Transfert::Recu(taille) = self.transfert else {
             return Ok(None);
         };
