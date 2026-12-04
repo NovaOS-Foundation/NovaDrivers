@@ -202,3 +202,27 @@ pub fn entree_msi(s: &impl Source, b: Bail) -> Option<[u8; 37]> {
     }
     Some(r)
 }
+
+/// Réunir les deux preuves sous la même garde. Aucune émission partielle
+/// si les lectures du repos et de la route donnent des valeurs incompatibles.
+/// La garde exclusive reste indispensable (un retour A-B-A est invisible).
+pub fn remise(s: &impl Source, b: Bail) -> Option<([[u8; 100]; 2], [u8; 37])> {
+    let avant = repos(s, b, false)?;
+    let route = entree_msi(s, b)?;
+    let apres = repos(s, b, false)?;
+    let mot = |o: usize| u32::from_le_bytes(avant[0][o..o + 4].try_into().unwrap());
+    let msi = |o: usize| u32::from_le_bytes(route[o..o + 4].try_into().unwrap());
+    if avant != apres
+        || avant[0][60..62] != route[5..7]
+        || mot(64) != msi(9)
+        || mot(92) != msi(21)
+        || mot(96) != msi(25)
+        || s.transition(b)? != [msi(29), msi(33)]
+        || !s.constate(b, Preuve::MsiRemappe)
+        || controle(s, b, false).is_none()
+        || s.courant() != Some(b)
+    {
+        return None;
+    }
+    Some((avant, route))
+}

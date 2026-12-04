@@ -620,9 +620,11 @@ fn production_double_privee_et_perte_de_preuve() {
             taille: 0x20000,
         };
         let s = |p, i| SourceTest(x, p, Cell::new(0), i);
-        for chemin in 0..3 {
+        for chemin in 0..4 {
             let produire = |src: &Coupure| {
-                if chemin == 2 {
+                if chemin == 3 {
+                    remise(src, x).is_some()
+                } else if chemin == 2 {
                     entree_msi(src, x).is_some()
                 } else {
                     repos(src, x, chemin == 1).is_some()
@@ -639,6 +641,16 @@ fn production_double_privee_et_perte_de_preuve() {
                 );
             }
         }
+        let (paire, route) = remise(&s(None, usize::MAX), x).unwrap();
+        ethernet_pci::variante::confirmer_repos(p, b, x.phy, false, [&paire[0], &paire[1]])
+            .unwrap();
+        assert_eq!(route, entree_msi(&s(None, 99), x).unwrap());
+        for i in 0..5 {
+            let mut autre = x;
+            autre.ids[i] += 1;
+            assert!(remise(&s(None, usize::MAX), autre).is_none());
+        }
+        assert!(remise(&s(Some(Preuve::MsiRemappe), usize::MAX), x).is_none());
         assert!(entree_msi(&s(None, 99), x).is_some());
         assert!(entree_msi(&s(Some(Preuve::MsiRemappe), 99), x).is_none());
         for fin in [false, true] {
