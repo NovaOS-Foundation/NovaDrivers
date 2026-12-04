@@ -244,3 +244,133 @@ pub fn remise(s: &impl Source, b: Bail) -> Option<([[u8; 100]; 2], [u8; 37])> {
     }
     (debut(s, b)? == garde).then_some((avant, route))
 }
+
+/// État privé du courtier, non copiable. Garder la garde du gestionnaire
+/// jusqu'à l'envoi de chaque réponse. Toute perte de l'état ou erreur
+/// impose la quarantaine. Aucune de ces observations ne libère une page.
+#[must_use]
+pub struct Suivi {
+    bail: Bail,
+    sequence: u64,
+    route: [u8; 37],
+    paire: [[u8; 100]; 2],
+    phase: Phase,
+}
+
+#[derive(PartialEq, Eq)]
+enum Phase {
+    Admission(u8),
+    EnCours,
+    Retrait,
+    Termine,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+pub enum Bilan {
+    Quarantaine,
+    // Le gestionnaire doit encore statuer sur la restitution effective.
+    RetraitCorrobore,
+}
+
+impl Suivi {
+    pub fn ouvrir(s: &impl Source, b: Bail) -> Option<(Self, [u8; 37])> {
+        let sequence = debut(s, b)?;
+        let (paire, route) = remise(s, b)?;
+        if debut(s, b)? != sequence {
+            return None;
+        }
+        Some((
+            Self {
+                bail: b,
+                sequence,
+                route,
+                paire,
+                phase: Phase::Admission(0),
+            },
+            route,
+        ))
+    }
+
+    fn admission(&self, s: &impl Source) -> Option<()> {
+        let b = self.bail;
+        (debut(s, b)? == self.sequence
+            && remise(s, b)? == (self.paire, self.route)
+            && debut(s, b)? == self.sequence)
+            .then_some(())
+    }
+
+    /// Consommer une fois chaque moitié du protocole privé. Ne jamais
+    /// ressortir la moitié mémorisée après une perte de garde ou un ABA.
+    pub fn passage(
+        mut self,
+        s: &impl Source,
+        retrait: bool,
+        tour: u8,
+    ) -> Option<(Self, [u8; 100])> {
+        let b = self.bail;
+        match (&self.phase, retrait, tour) {
+            (Phase::Admission(i), false, 0 | 1) if *i == tour => {
+                self.admission(s)?;
+                self.phase = Phase::Admission(tour + 1);
+            }
+            (Phase::EnCours, true, 0) => {
+                let nouvelle = debut(s, b)?;
+                if nouvelle <= self.sequence {
+                    return None;
+                }
+                self.paire = repos(s, b, true)?;
+                if debut(s, b)? != nouvelle {
+                    return None;
+                }
+                self.sequence = nouvelle;
+                self.phase = Phase::Retrait;
+            }
+            (Phase::Retrait, true, 1) => {
+                self.verifier_fin(s)?;
+                self.phase = Phase::Termine;
+            }
+            _ => return None,
+        }
+        let message = self.paire[tour as usize];
+        Some((self, message))
+    }
+
+    /// Dernier contrôle avant le premier changement sous garde exclusive.
+    pub fn engager(mut self, s: &impl Source) -> Option<Self> {
+        if self.phase != Phase::Admission(2) {
+            return None;
+        }
+        self.admission(s)?;
+        self.phase = Phase::EnCours;
+        Some(self)
+    }
+
+    fn verifier_fin(&self, s: &impl Source) -> Option<()> {
+        let b = self.bail;
+        (debut(s, b)? == self.sequence
+            && repos(s, b, true)? == self.paire
+            && debut(s, b)? == self.sequence)
+            .then_some(())
+    }
+
+    /// Le signal du client peut opposer un veto. Seul le gestionnaire
+    /// fournit le solde des prêts et la preuve de révocation effective.
+    pub fn terminer(
+        self,
+        s: &impl Source,
+        prets: Option<u64>,
+        revoque: bool,
+        doute: bool,
+    ) -> Bilan {
+        if self.phase == Phase::Termine
+            && !doute
+            && prets == Some(0)
+            && revoque
+            && self.verifier_fin(s).is_some()
+        {
+            Bilan::RetraitCorrobore
+        } else {
+            Bilan::Quarantaine
+        }
+    }
+}

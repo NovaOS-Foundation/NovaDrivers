@@ -575,7 +575,7 @@ fn production_double_privee_et_perte_de_preuve() {
             // Les deux paires de relevés peuvent être identiques malgré
             // un retrait puis une réattribution entre repos et route.
             Some(match self.3 {
-                1001=>0,1002=>3,1003 if self.2.get()>=10=>4,_=>2
+                1001=>0,1002=>3,1003 if self.2.get()>=10=>4,1005=>4,1006=>6,_=>2
             })
         }
         fn courant(&self) -> Option<Bail> {
@@ -655,6 +655,35 @@ fn production_double_privee_et_perte_de_preuve() {
                 );
             }
         }
+        // Même bail et mêmes octets après perte de garde. Les phases
+        // sont linéaires, avec contrôle final distinct de la voie IPC.
+        let debut=||Suivi::ouvrir(&s(None,999),x).unwrap().0;
+        let premier=||debut().passage(&s(None,999),false,0).unwrap().0;
+        let pret=||premier().passage(&s(None,999),false,1).unwrap().0;
+        let actif=||pret().engager(&s(None,999)).unwrap();
+        let retrait=||actif().passage(&s(None,1005),true,0).unwrap().0;
+        let fin=||retrait().passage(&s(None,1005),true,1).unwrap().0;
+        assert!(debut().engager(&s(None,999)).is_none());
+        assert!(debut().passage(&s(None,999),false,1).is_none());
+        assert!(premier().passage(&s(None,999),false,0).is_none());
+        assert!(premier().passage(&s(None,1005),false,1).is_none());
+        assert!(premier().passage(&s(Some(Preuve::Pages),999),false,1).is_none());
+        assert!(pret().engager(&s(None,1005)).is_none());
+        assert!(actif().passage(&s(None,999),true,0).is_none());
+        assert!(retrait().passage(&s(None,1006),true,1).is_none());
+        assert!(retrait().passage(&s(Some(Preuve::Purge),1005),true,1).is_none());
+        assert!(fin().passage(&s(None,1005),true,1).is_none());
+        assert_eq!(actif().terminer(&s(None,1005),Some(0),true,false),Bilan::Quarantaine);
+        for (solde,revoque,doute,garde) in [(None,true,false,1005),(Some(1),true,false,1005),
+            (Some(0),false,false,1005),(Some(0),true,true,1005),(Some(0),true,false,1006)] {
+            assert_eq!(fin().terminer(&s(None,garde),solde,revoque,doute),Bilan::Quarantaine);
+        }
+        for preuve in [Preuve::Mac,Preuve::Phy,Preuve::Domaine,Preuve::IrqMasquee,Preuve::Drainage,
+                       Preuve::Purge,Preuve::Invalidations] {
+            assert_eq!(fin().terminer(&s(Some(preuve),1005),Some(0),true,false),Bilan::Quarantaine);
+        }
+        assert_eq!(fin().terminer(&s(None,1005),Some(0),true,false),Bilan::RetraitCorrobore);
+        println!("Suivi {} | deux passages | perte garde, solde, revocation et veto verifies",if profil==Variante::Alx {"ALX B0"} else {"Intel TGP"});
         for defaut in [1001,1002,1003,1004] {
             assert!(remise(&s(None,defaut),x).is_none());
         }
