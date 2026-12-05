@@ -2,6 +2,9 @@
 //! Collecteur du courtier privé, sans accès matériel implicite. La source
 //! doit rester sous la garde exclusive du gestionnaire pendant le relevé.
 //! Une réponse absente impose la quarantaine au gestionnaire.
+#[allow(dead_code)]
+#[path = "lecture_bornee.rs"]
+mod lecture_bornee;
 #[path = "prise.rs"]
 pub mod prise;
 
@@ -123,6 +126,9 @@ fn mac_au_repos(s: &impl Source, b: Bail) -> Option<[u32; 10]> {
             v[4] = mot(s, 0x400)?;
             v[6] = mot(s, 8)?;
             v[7] = s.anneaux_pch()?.into();
+            let gestion=(mot(s,0x5b54)?,mot(s,0x5820)?);
+            if lecture_bornee::gestion_suspecte(gestion.0,gestion.1) ||
+                gestion!=(mot(s,0x5b54)?,mot(s,0x5820)?) {return None}
             v[8] = mot(s, 0xf00)?;
             v[9] = mot(s, 0x5f04)?;
             if v[2] != 0

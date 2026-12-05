@@ -612,7 +612,7 @@ fn production_double_privee_et_perte_de_preuve() {
             }
             match (self.0.profil, o) {
                 (Variante::Alx, 0x1604 | 0x15a0 | 0x1590 | 0x1480 | 0x1410)
-                | (Variante::Tgp, 0xd0 | 0x100 | 0x400 | 8) => Some(0),
+                | (Variante::Tgp, 0xd0 | 0x100 | 0x400 | 8 | 0x5b54 | 0x5820) => Some(0),
                 (Variante::Tgp, 0xf00) => Some(32),
                 (Variante::Tgp, 0x5f04) => Some(4096),
                 _ => None,
@@ -745,3 +745,7 @@ fn scellement_rx_sans_restitution_implicite() {
         assert_eq!(port(p).sceller_rx(autre),None);
     }
 }
+
+#[allow(dead_code)]
+#[path="../../kernel/src/hardware/physical_dma/port_oem.rs"]
+mod port_oem;
