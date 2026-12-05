@@ -2,6 +2,9 @@
 //! Collecteur du courtier privé, sans accès matériel implicite. La source
 //! doit rester sous la garde exclusive du gestionnaire pendant le relevé.
 //! Une réponse absente impose la quarantaine au gestionnaire.
+#[path = "prise.rs"]
+pub mod prise;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Variante {
     Alx,
@@ -99,15 +102,10 @@ fn controle(s: &impl Source, b: Bail, retrait: bool) -> Option<u16> {
 fn mot(s: &impl Source, o: u32) -> Option<u32> {
     s.registre(o).filter(|v| *v != u32::MAX)
 }
-fn etat(s: &impl Source, b: Bail, retrait: bool) -> Option<[u32; 10]> {
-    let preuves = controle(s, b, retrait)?;
-    let c = s.commande()?;
-    if c & 7 != 2 || s.identite_phy()? != b.phy {
-        return None;
-    }
+// Lecture non destructive commune avant la transition, pendant la garde
+// et après restitution. Ne pas solliciter le PHY sans propriété du sémaphore.
+fn mac_au_repos(s: &impl Source, b: Bail) -> Option<[u32; 10]> {
     let mut v = [0; 10];
-    v[0] = u32::from(c) | (u32::from(preuves) << 16);
-    v[1] = b.phy;
     match b.profil {
         Variante::Alx => {
             v[2] = mot(s, 0x1604)?;
@@ -115,13 +113,7 @@ fn etat(s: &impl Source, b: Bail, retrait: bool) -> Option<[u32; 10]> {
             v[4] = mot(s, 0x1590)?;
             v[5] = mot(s, 0x1480)?;
             v[6] = mot(s, 0x1410)?;
-            if c & 0x400 != 0
-                || v[2] != 0
-                || v[3] >> 31 != 0
-                || v[4] & 32 != 0
-                || v[5] & 3 != 0
-                || v[6] & 15 != 0
-            {
+            if v[2] != 0 || v[3] >> 31 != 0 || v[4] & 32 != 0 || v[5] & 3 != 0 || v[6] & 15 != 0 {
                 return None;
             }
         }
@@ -137,13 +129,29 @@ fn etat(s: &impl Source, b: Bail, retrait: bool) -> Option<[u32; 10]> {
                 || (v[3] | v[4]) & 2 != 0
                 || v[6] & 0x80000 != 0
                 || v[7] & 0x100 != 0
-                || v[8] & 32 == 0
                 || v[9] & 0x1000 == 0
             {
                 return None;
             }
         }
     }
+    Some(v)
+}
+fn etat(s: &impl Source, b: Bail, retrait: bool) -> Option<[u32; 10]> {
+    let preuves = controle(s, b, retrait)?;
+    let c = s.commande()?;
+    if c & 7 != 2 || s.identite_phy()? != b.phy {
+        return None;
+    }
+    let mut v = mac_au_repos(s, b)?;
+    if match b.profil {
+        Variante::Alx => c & 0x400 != 0,
+        Variante::Tgp => v[8] & 32 == 0,
+    } {
+        return None;
+    }
+    v[0] = u32::from(c) | (u32::from(preuves) << 16);
+    v[1] = b.phy;
     // Les dernières observations appartiennent encore à la même
     // incarnation. Le producteur doit détenir la garde sur tout l'intervalle.
     if controle(s, b, retrait)? != preuves
@@ -250,6 +258,7 @@ pub fn remise(s: &impl Source, b: Bail) -> Option<([[u8; 100]; 2], [u8; 37])> {
 /// impose la quarantaine. Aucune de ces observations ne libère une page.
 #[must_use]
 pub struct Suivi {
+    admission_initiale: u64,
     bail: Bail,
     sequence: u64,
     route: [u8; 37],
@@ -282,6 +291,7 @@ impl Suivi {
         Some((
             Self {
                 bail: b,
+                admission_initiale: sequence,
                 sequence,
                 route,
                 paire,

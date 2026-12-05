@@ -429,6 +429,7 @@ fn revision_propriete_phy_errata_et_repos() {
         (Profil::I219Tgp, Some([0x20, 0x20])),
         (Profil::I219Tgp, Some([0x80, 0x20])),
         (Profil::AlxB0, None),
+        (Profil::AlxB0, Some([2, 2])),
         (Profil::AlxB0, Some([0x406, 2])),
         (Profil::AlxB0, Some([0x10002, 2])),
     ] {
@@ -724,5 +725,23 @@ fn production_double_privee_et_perte_de_preuve() {
             autre.ids[4] += 1;
             assert!(repos(&s(None, 99), autre, fin).is_none());
         }
+    }
+}
+
+mod test_prise;
+
+#[test]
+fn scellement_rx_sans_restitution_implicite() {
+    for p in PROFILS {
+        let mut d = port(p);
+        d.preter_rx(bail()).unwrap();
+        assert_eq!(d.sceller_rx(bail()),Some([0,1]));
+        let mut d = port(p);
+        d.preter_rx(bail()).unwrap();
+        assert_eq!(d.retirer(bail()),Ok(Etat::Quarantaine));
+        assert_eq!(d.sceller_rx(bail()),None);
+        let mut autre=bail();
+        autre.epoch+=1;
+        assert_eq!(port(p).sceller_rx(autre),None);
     }
 }

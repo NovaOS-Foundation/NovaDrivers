@@ -65,6 +65,7 @@ pub fn examiner(p: Profil, o: &Observations) -> Result<(), Erreur> {
             // Refuser tout changement de décodage, BME ou autre fonction. Le
             // courtier doit avoir masqué les sources avant de rendre INTx livrable.
             if avant > u32::from(u16::MAX)
+                || avant & 0x400 == 0
                 || ecrit != avant & !0x400
                 || ecrit != u32::from(o.commande_pci)
             {

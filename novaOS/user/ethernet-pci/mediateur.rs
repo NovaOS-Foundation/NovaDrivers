@@ -371,8 +371,6 @@ impl Backend for Adaptateur {
         })
     }
     fn fermer(mut self) -> Result<()> {
-        let etat = self.p.retirer(self.bail).map_err(|_| REFUSED)?;
-        let mut incertain = etat == ethernet_pci::port::Etat::Quarantaine;
         let mut etape = 0;
         while let Some(w) = registres::arret(self.profil, etape) {
             let mut m = [0; 12];
@@ -385,11 +383,28 @@ impl Backend for Adaptateur {
             etape += 1;
         }
         let confirmation = self.confirmer_repos(true);
-        incertain |= confirmation.is_err();
-        // La réponse clôt les entrées CPU. Seul le gestionnaire peut rendre les pages.
-        self.c.envoyer(NIC, &[9, u8::from(incertain)])?;
+        if self.profil == Profil::I82574L {
+            let etat = self.p.retirer(self.bail).map_err(|_| REFUSED)?;
+            let doute = u8::from(etat == ethernet_pci::port::Etat::Quarantaine);
+            self.c.envoyer(NIC, &[9, doute])?;
+            let r = self.c.recevoir(NIC)?;
+            require(r.len == 2 && r.payload[..2] == [0, doute])?;
+            return confirmation;
+        }
+        // Message privé sur le canal lié au bail. Une rupture, une ancienne
+        // version ou un veto interdit la restitution au gestionnaire.
+        let plage = self.p.sceller_rx(self.bail);
+        if confirmation.is_err() || self.nombre != 0 || self.a_notifier != 0 || plage.is_none() {
+            self.c.envoyer(NIC, &[9, 1])?;
+            return Err(REFUSED);
+        }
+        let [lu, offert] = plage.ok_or(REFUSED)?;
+        let mut m = [0; 18];
+        m[..2].copy_from_slice(&[19, 1]);
+        m[2..10].copy_from_slice(&lu.to_le_bytes());
+        m[10..].copy_from_slice(&offert.to_le_bytes());
+        self.c.envoyer(NIC, &m)?;
         let r = self.c.recevoir(NIC)?;
-        require(r.len == 2 && r.payload[..2] == [0, u8::from(incertain)])?;
-        confirmation
+        require(r.len == 2 && r.payload[..2] == [0, 0])
     }
 }

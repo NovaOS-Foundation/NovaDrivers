@@ -307,6 +307,16 @@ impl Port {
         }
         Ok(irq)
     }
+    /// Consomme le port sans solder un prêt. Le courtier compare les
+    /// deux compteurs absolus avec son propre registre après révocation.
+    pub fn sceller_rx(self, bail: Binding) -> Option<[u64; 2]> {
+        (self.bail == bail
+            && self.etat == Etat::Actif
+            && self.prod_tx == self.cons_tx
+            && self.prod_rx.checked_sub(self.cons_rx)? <= u64::from(u8::MAX))
+        .then_some([self.cons_rx, self.prod_rx])
+    }
+
     /// Ferme définitivement les entrées. Le retour des mappings appartient au gestionnaire.
     pub fn retirer(&mut self, bail: Binding) -> Result<Etat, Erreur> {
         if bail != self.bail {
