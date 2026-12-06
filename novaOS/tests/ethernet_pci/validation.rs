@@ -749,3 +749,10 @@ fn scellement_rx_sans_restitution_implicite() {
 #[allow(dead_code)]
 #[path="../../kernel/src/hardware/physical_dma/port_oem.rs"]
 mod port_oem;
+
+#[path="../../kernel/src/hardware/physical_dma/suivi_irq.rs"]
+mod suivi_irq;
+
+use ethernet_pci::{geometrie,selection};
+#[path="../../user/ethernet-pci/offre.rs"]
+mod offre;
