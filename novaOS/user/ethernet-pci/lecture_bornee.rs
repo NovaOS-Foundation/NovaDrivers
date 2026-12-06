@@ -18,6 +18,34 @@ pub fn profil(id: u32, cr: u32) -> Option<Mac> {
         _ => None,
     }
 }
+/// Indices de refus communs au BSP et au courtier. Même tous favorables,
+/// ces bits ne prouvent ni le drainage des descripteurs ni la remise PHY.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndicesTgp {
+    pub gestion: bool,
+    pub verrou: bool,
+    pub irq_masquees: bool,
+    pub rx_tx_arretes: bool,
+    pub vidange_observee: bool,
+    pub liaison: bool,
+    pub reset_phy_lie_pci: bool,
+}
+pub fn indices_tgp(m: [u32; 8]) -> Option<IndicesTgp> {
+    if m.contains(&u32::MAX) {
+        return None;
+    }
+    let [status, ims, rctl, tctl, ext, manc, fwsm, debug] = m;
+    Some(IndicesTgp {
+        gestion: gestion_suspecte(fwsm, manc),
+        verrou: ext & 32 != 0,
+        irq_masquees: ims == 0,
+        rx_tx_arretes: (rctl | tctl) & 2 == 0,
+        vidange_observee: status & 0x80000 == 0 && debug & 4096 != 0,
+        liaison: status & 2 != 0,
+        reset_phy_lie_pci: fwsm & 64 != 0,
+    })
+}
+
 impl Mac {
     pub fn mots(self) -> &'static [usize] {
         match self {
