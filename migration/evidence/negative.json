@@ -1,0 +1,127 @@
+[
+  {
+    "case": "empty repository",
+    "expected": "missing locked revision",
+    "invoked_make": false
+  },
+  {
+    "case": "missing blob despite historical copy",
+    "expected": "be8a77dcaa94c5ab99726e56541246876ddc8343",
+    "invoked_make": false
+  },
+  {
+    "case": "false loose blob",
+    "expected": "driver object",
+    "invoked_make": false
+  },
+  {
+    "case": "dirty checkout ignored",
+    "expected": "accept",
+    "invoked_make": false
+  },
+  {
+    "case": "occupied output",
+    "expected": "occupied destination",
+    "invoked_make": false
+  },
+  {
+    "case": "valid gate",
+    "expected": "accept",
+    "invoked_make": true
+  },
+  {
+    "case": "missing repository",
+    "expected": "No such file",
+    "invoked_make": false
+  },
+  {
+    "case": "wrong repository",
+    "expected": "missing locked revision",
+    "invoked_make": false
+  },
+  {
+    "case": "edited input",
+    "expected": "driver input",
+    "invoked_make": false
+  },
+  {
+    "case": "changed mode",
+    "expected": "driver input",
+    "invoked_make": false
+  },
+  {
+    "case": "missing assembled file",
+    "expected": "novaOS/user/nvme_driver.rs",
+    "invoked_make": false
+  },
+  {
+    "case": "symlink",
+    "expected": "linked path",
+    "invoked_make": false
+  },
+  {
+    "case": "hardlink",
+    "expected": "unsafe type",
+    "invoked_make": false
+  },
+  {
+    "case": "extra source",
+    "expected": "system source inventory",
+    "invoked_make": false
+  },
+  {
+    "case": "shared MAC reader modified",
+    "expected": "driver input",
+    "invoked_make": false
+  },
+  {
+    "case": "wrong receipt",
+    "expected": "invalid receipt",
+    "invoked_make": false
+  },
+  {
+    "case": "missing receipt",
+    "expected": ".novadrivers.json",
+    "invoked_make": false
+  },
+  {
+    "case": "extra system input",
+    "expected": "system source inventory",
+    "invoked_make": false
+  },
+  {
+    "case": "altered novaOS/kernel/build.rs",
+    "expected": "system source inventory",
+    "invoked_make": false
+  },
+  {
+    "case": "altered novaOS/user/storage/runtime.rs",
+    "expected": "system source inventory",
+    "invoked_make": false
+  },
+  {
+    "case": "altered novaOS/user/ethernet/backend.rs",
+    "expected": "NovaOS input",
+    "invoked_make": false
+  },
+  {
+    "case": "altered components/novakernel.lock.json",
+    "expected": "NovaOS input",
+    "invoked_make": false
+  },
+  {
+    "case": "altered components/.novacoreutils.sha256",
+    "expected": "system source inventory",
+    "invoked_make": false
+  },
+  {
+    "case": "missing system receipt",
+    "expected": ".novacoreutils.json",
+    "invoked_make": false
+  },
+  {
+    "case": "restored gate",
+    "expected": "accept",
+    "invoked_make": true
+  }
+]

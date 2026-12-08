@@ -1,0 +1,10 @@
+{
+  "package": {
+    "prefix": "novaOS",
+    "sha256": "32a0f922323952e6696a02d7a6c1bbd7265c49761435589ce3043d476a758316"
+  },
+  "witness": {
+    "prefix": "/nova/novaOS",
+    "sha256": "3ed158b2cf6a572c913f4b924626d18026884a9394db809ccb6fedaa37996748"
+  }
+}

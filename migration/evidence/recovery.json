@@ -1,0 +1,40 @@
+{
+  "checked": "independent encrypted SSD chain, restored before projection",
+  "existing": {
+    "commits": 1116,
+    "fsck": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": ""
+    },
+    "increment": 177,
+    "objects": 27469,
+    "private": 86,
+    "refs": 120,
+    "trees": 10
+  },
+  "local_state": "Existing worktree indexes and tracked/untracked local deltas matched or were supplied by the increment. Ignored build caches outside scope. Session refs excluded. No production restore.",
+  "outside_scope_path_history": 11,
+  "projection": "bc05043d405fddbaa903f1c9953d6d6a72fa7082",
+  "projection_scan": {
+    "blob": 273,
+    "commit": 55,
+    "tree": 285
+  },
+  "published_private": 0,
+  "restored": {
+    "commits": 1122,
+    "fsck": {
+      "exit": 0,
+      "stderr": "",
+      "stdout": ""
+    },
+    "increment": 183,
+    "objects": 27652,
+    "private": 86,
+    "refs": 122,
+    "trees": 10
+  },
+  "scope_blob": "0ae32673136752c5ca6ab069e05c0b520d8f6deb",
+  "source": "53b4f40a147224782073e83781da569dac354ca0"
+}

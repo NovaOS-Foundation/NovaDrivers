@@ -1,0 +1,38 @@
+{
+  "date": "2026-12-08",
+  "distinct_sha256": 173,
+  "efi_matches_04C": 1,
+  "identical_pairs": 179,
+  "ignored_per_host": 1,
+  "ordinary_matches_04C": 112,
+  "passed_per_host_per_tree": 152,
+  "preliminary_reference_errors": [
+    "SIGTRAP compiling poly1305 without the documented bare flags",
+    "demo.ld used for a VirtIO port requiring novafs/service.ld",
+    "Homebrew rustc lacked bare core for 4D"
+  ],
+  "projection_seconds": {
+    "5w": 6.038,
+    "aarch64": 18.036,
+    "actors4d": 12.238,
+    "assembly": 9.907,
+    "check": 3.247,
+    "ids": 0.076,
+    "models": 62.371,
+    "negative": 53.448,
+    "registry": 1.213,
+    "verify": 2.629,
+    "witness": 5.237,
+    "x86_64": 17.854
+  },
+  "publication_scope": "NovaOS-Foundation/NovaDrivers",
+  "reference_seconds": {
+    "actors4d": 11.447,
+    "kernel_arm64": 15.203,
+    "kernel_x86_64": 15.139,
+    "models": 60.141
+  },
+  "registry_index": "temporary",
+  "source_replay_identical": true,
+  "system_activation": false
+}

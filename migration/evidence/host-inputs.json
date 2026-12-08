@@ -1,0 +1,58 @@
+{
+  "aarch64-apple-darwin-input": [
+    "novaOS/abi/input.rs",
+    "novaOS/tests/input_6d/host.rs",
+    "novaOS/user/input/hid.rs",
+    "novaOS/user/input/layout.rs",
+    "novaOS/user/input/set2.rs"
+  ],
+  "aarch64-apple-darwin-nvme": [
+    "novaOS/tests/nvme_diagnostic.rs",
+    "novaOS/user/nvme_diagnostic.rs"
+  ],
+  "aarch64-apple-darwin-pci": [
+    "novaOS/kernel/src/hardware/physical_dma/port_oem.rs",
+    "novaOS/kernel/src/hardware/physical_dma/suivi_irq.rs",
+    "novaOS/tests/ethernet_pci/modele.rs",
+    "novaOS/tests/ethernet_pci/support.rs",
+    "novaOS/tests/ethernet_pci/test_prise.rs",
+    "novaOS/tests/ethernet_pci/validation.rs",
+    "novaOS/user/ethernet-pci/identifiants.rs",
+    "novaOS/user/ethernet-pci/lecture_bornee.rs",
+    "novaOS/user/ethernet-pci/offre.rs",
+    "novaOS/user/ethernet-pci/selection.rs"
+  ],
+  "aarch64-apple-darwin-virtio": [
+    "novaOS/user/virtio_net/init.rs",
+    "novaOS/user/virtio_net/mod.rs",
+    "novaOS/user/virtio_net/tests.rs"
+  ],
+  "x86_64-apple-darwin-input": [
+    "novaOS/abi/input.rs",
+    "novaOS/tests/input_6d/host.rs",
+    "novaOS/user/input/hid.rs",
+    "novaOS/user/input/layout.rs",
+    "novaOS/user/input/set2.rs"
+  ],
+  "x86_64-apple-darwin-nvme": [
+    "novaOS/tests/nvme_diagnostic.rs",
+    "novaOS/user/nvme_diagnostic.rs"
+  ],
+  "x86_64-apple-darwin-pci": [
+    "novaOS/kernel/src/hardware/physical_dma/port_oem.rs",
+    "novaOS/kernel/src/hardware/physical_dma/suivi_irq.rs",
+    "novaOS/tests/ethernet_pci/modele.rs",
+    "novaOS/tests/ethernet_pci/support.rs",
+    "novaOS/tests/ethernet_pci/test_prise.rs",
+    "novaOS/tests/ethernet_pci/validation.rs",
+    "novaOS/user/ethernet-pci/identifiants.rs",
+    "novaOS/user/ethernet-pci/lecture_bornee.rs",
+    "novaOS/user/ethernet-pci/offre.rs",
+    "novaOS/user/ethernet-pci/selection.rs"
+  ],
+  "x86_64-apple-darwin-virtio": [
+    "novaOS/user/virtio_net/init.rs",
+    "novaOS/user/virtio_net/mod.rs",
+    "novaOS/user/virtio_net/tests.rs"
+  ]
+}
