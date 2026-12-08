@@ -1,0 +1,71 @@
+{
+  "assembled_inputs": {
+    "files": 8094,
+    "sha256": "4a9e7d2c7474e9a8038a3de64124ceeca2aacf1e8692599f016c62b72691455f"
+  },
+  "assembly": {
+    "coreutils": {
+      "commit": "543aeb997dc2edca011e4ed5123c615a3c9eeb27",
+      "sha256": "391876215aec010cf20f9860c28b77078b188df5b5f21fc2d2a238d8f815fda9",
+      "tree": "5427ca116f245d4c471066a6dd0d82f3d82942f8"
+    },
+    "novaFS": {
+      "commit": "f38b6404a2b0a7b14dabf732706744b76b408ebc",
+      "files": 544,
+      "repository": "https://github.com/NovaOS-Foundation/NovaFS.git",
+      "sha256": "4c2b739734ec058664cd14332a1a9a3440c00cca6f35c0cf8ca0f4d4b4d65aae",
+      "tree": "0abbc21df1c355a1b0fc1c17198bd59eab0a7587"
+    },
+    "novaKernel": {
+      "commit": "f3efc891e01352b49225941d15b74cb28be73910",
+      "files": 252,
+      "inventory_sha256": "b6a1e166efc352114bd52e2f33c4ad7f7591d68ee3e6c109dc4aa8a1288b2c5c",
+      "lock_sha256": "b94b3de897d5d4939f1dca52ce432bc85707347a8ff2f1feeef0fac07b228607",
+      "manifest_sha256": "3af9a5f4290dc4bb23e4045171cf3aee0bbf068e81029d5df3979ca26a3ddc97",
+      "notices_checked": 9,
+      "projection": "67872ae0c6697a20c015f500b5dd838fb9d63550",
+      "projection_tree": "ecf99cd50335dad6584640056541587f05f895fa",
+      "repository": "https://github.com/NovaOS-Foundation/NovaKernel.git",
+      "tree": "db26e1aa7e8ecabe41cf119a62c73ea2fc7b73da"
+    },
+    "novaOS": "53b4f40a147224782073e83781da569dac354ca0",
+    "novaSDK": {
+      "commit": "df8e59aafca7ca75aa57413f09644721fd7a99ec",
+      "dependencies": {
+        "novacoreutils.lock.json": "277a41f0eab5d924ca9c3c749da2968290156cfc430a3b2c7b7803b15175656b",
+        "novafs.lock.json": "529926060bb8eb6b1aaf3bdcd4d984d49672a051f7b9eca085fd4cbb6075a002"
+      },
+      "files": 123,
+      "inventory_sha256": "96592451e80c5bbfd04e15d4f664da28ab18504725e0856668a862224306887f",
+      "lock_sha256": "b67121704d8f48dbac649e05deba6032b70cb5b31435f45e89b009bb9f1dc339",
+      "projection": "dc2ca03b52bbeecee491ffa21120b813ab8876e9",
+      "projection_tree": "2fd2b34ae206abd3e5579468eb5fdb3a92deccc1",
+      "repository": "https://github.com/NovaOS-Foundation/NovaSDK.git",
+      "source": "ba398f73d57c37738fabfc0e0f1fae6bbee55532",
+      "tree": "4c387c5f54ef47f8c1abaf9bffacda7998599914"
+    }
+  },
+  "inventory_sha256": "8515cb3e272416df3d76c890fb7b8667e1365b071f05153f862069076c9e2372",
+  "locks": {
+    "components/Cargo.lock": "861343899cd42935884a24b47edbe592e7ae0d930ccc601c3e9ce7e82d2298cf",
+    "components/novacoreutils.lock.json": "277a41f0eab5d924ca9c3c749da2968290156cfc430a3b2c7b7803b15175656b",
+    "components/novafs.lock.json": "529926060bb8eb6b1aaf3bdcd4d984d49672a051f7b9eca085fd4cbb6075a002",
+    "components/novakernel.lock.json": "b94b3de897d5d4939f1dca52ce432bc85707347a8ff2f1feeef0fac07b228607",
+    "components/novasdk.lock.json": "b67121704d8f48dbac649e05deba6032b70cb5b31435f45e89b009bb9f1dc339",
+    "novaOS/Cargo.lock": "707a2151a7b2a2c309ea4c64833d0eafda58d04ff270b9306dac79b81149cfd4",
+    "novaOS/boot/diagnostic-5u/Cargo.lock": "d03e61b502e472bd7e63630976d7559f6fede970ff500c8f49989afa1190923d",
+    "novaOS/libs/catalogue-pilotes/Cargo.lock": "f2c5bf17c772766081922947638768fafec68b8ebc99ebb0b658034dfc044060",
+    "novaOS/libs/gestionnaire-pilotes/Cargo.lock": "3ac645d56f81ac2aa41360dd3dfb2437403c72acfab18003c694dfbbb1167533",
+    "novaOS/tests/killer_e2400/Cargo.lock": "088378ef50d0fb40f8c2ad988c50bf98b548284a788a84e53b9f84d48c950f85",
+    "novaOS/user/gestionnaire-4d/Cargo.lock": "ab9cf25286b3402c75729bb4c797bbc5c2a1b4a2ff40b8a746735c92a9204636",
+    "novaOS/user/novaauth/Cargo.lock": "5a97ee8c3c86eb1d2722e534ab71eecf7bbfafc5f9d2dd06654a3e1f8ed35d00"
+  },
+  "mapping_sha256": "e260bf9d4dc0f8fce295f772743a26f65d3321762196d00c15bc2ece3af159d8",
+  "projection": "bc05043d405fddbaa903f1c9953d6d6a72fa7082",
+  "receipt_sha256": "6ce6411d8eb83c9d1b3ffd62c89428e8c147a20e1719ea4e4b7ee6fce695a4b6",
+  "repository": "https://github.com/NaviStorm/NovaOS.git",
+  "revision": "53b4f40a147224782073e83781da569dac354ca0",
+  "scope_sha256": "2062b8394ceec098d4d17704799527e6b81537d5c8907022ad121e5ab65e9a0f",
+  "source_tree": "515850967309357915bb2a9cd0ce267f19267629",
+  "tree": "bb50ec15ba53067a05f7385baff3d85a7a775966"
+}
