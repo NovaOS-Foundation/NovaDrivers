@@ -4,7 +4,10 @@
 use std::collections::BTreeMap;
 
 pub struct Bus {
-    pages: BTreeMap<u64, (u8, Box<[u8; 4096]>)>,
+    // IOVA -> droits et adresse physique. Les octets sont indexés
+    // séparément par la PA entière, y compris au-delà de 4 Gio.
+    pages: BTreeMap<u64, (u8, u64)>,
+    ram: BTreeMap<u64, Box<[u8; 4096]>>,
     pub interne: [u8; 512],
     pub bme: bool,
     pub en_vol: usize,
@@ -12,7 +15,16 @@ pub struct Bus {
 }
 impl Bus {
     pub fn nouveau(intel: bool) -> Self {
+        Self::placer(intel, None).unwrap()
+    }
+    /// Sans plafond explicite, conserver le placement identité historique.
+    /// Sinon répartir en descendant depuis le sommet, une page sur deux.
+    pub fn placer(intel: bool, haut: Option<u64>) -> Option<Self> {
+        if haut.is_some_and(|h| h % 4096 != 0) {
+            return None;
+        }
         let mut b = Self {
+            ram: BTreeMap::new(),
             pages: BTreeMap::new(),
             interne: [0xd6; 512],
             bme: false,
@@ -27,39 +39,52 @@ impl Bus {
             (0x20_0000, 128, 2),
         ] {
             for i in 0..n {
-                b.pages
-                    .insert(addr + i * 4096, (perms, Box::new([0; 4096])));
+                let iova = addr + i * 4096;
+                let pa = match haut {
+                    None => iova,
+                    Some(h) => h.checked_sub(4096 + (b.pages.len() as u64) * 8192)?,
+                };
+                if pa == 0
+                    || b.pages.insert(iova, (perms, pa)).is_some()
+                    || b.ram.insert(pa, Box::new([0; 4096])).is_some()
+                {
+                    return None;
+                }
             }
         }
-        b
+        Some(b)
     }
     pub fn cpu(&mut self, addr: u64, data: &[u8]) {
-        let page = self.pages.get_mut(&(addr & !4095)).unwrap();
+        let pa = self.pages[&(addr & !4095)].1;
+        let page = self.ram.get_mut(&pa).unwrap();
         let k = (addr & 4095) as usize;
-        page.1[k..k + data.len()].copy_from_slice(data);
+        page[k..k + data.len()].copy_from_slice(data);
     }
     pub fn copie(&self, addr: u64, n: usize) -> Vec<u8> {
         let k = (addr & 4095) as usize;
-        self.pages[&(addr & !4095)].1[k..k + n].to_vec()
+        self.ram[&self.pages[&(addr & !4095)].1][k..k + n].to_vec()
     }
     pub fn dma(&self, addr: u64, n: usize, dir: u8) -> bool {
         self.bme
+            && self.quarantaine == 0
+            && matches!(dir, 1..=3)
             && n > 0
             && addr.checked_add(n as u64 - 1).is_some_and(|fin| {
                 (addr / 4096..=fin / 4096).all(|p| {
                     self.pages
                         .get(&(p * 4096))
-                        .is_some_and(|m| m.0 & dir == dir)
+                        .is_some_and(|m| m.0 & dir == dir && self.ram.contains_key(&m.1))
                 })
             })
     }
     pub fn retirer(&mut self, achevement: bool, invalidation: bool) -> bool {
         self.bme = false;
-        if self.en_vol != 0 || !achevement || !invalidation {
+        if self.quarantaine != 0 || self.en_vol != 0 || !achevement || !invalidation {
             self.quarantaine = self.pages.len();
             return false;
         }
         self.pages.clear();
+        self.ram.clear();
         self.quarantaine = 0;
         true
     }
@@ -219,6 +244,9 @@ impl Nic {
 }
 
 impl Bus {
+    pub fn placement(&self) -> impl Iterator<Item = (u64, u64, u8)> + '_ {
+        self.pages.iter().map(|(&a, &(d, r))| (a, r, d))
+    }
     /// Lecture du modèle indépendant, sans reconstruire le résultat à partir
     /// de la carte annoncée par le pilote.
     pub fn traductions(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
