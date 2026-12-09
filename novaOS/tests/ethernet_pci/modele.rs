@@ -13,6 +13,7 @@ pub struct Bus {
     pub en_vol: usize,
     pub quarantaine: usize,
     terminal: bool,
+    traduction: Option<std::rc::Rc<dyn Fn(u64) -> Option<(u64, u8)>>>,
 }
 impl Bus {
     pub fn nouveau(intel: bool) -> Self {
@@ -32,6 +33,7 @@ impl Bus {
             en_vol: 0,
             quarantaine: 0,
             terminal: false,
+            traduction: None,
         };
         for (addr, n, perms) in [
             (0x1000, 1, if intel { 3 } else { 1 }),
@@ -66,6 +68,22 @@ impl Bus {
         let k = (addr & 4095) as usize;
         self.ram[&self.pages[&(addr & !4095)].1][k..k + n].to_vec()
     }
+    /// Lier le chemin DMA du modèle aux pages installées. La carte privée
+    /// sert au rangement de la RAM. Une divergence refuse le transfert.
+    pub fn lier_traduction(
+        &mut self,
+        lecture: std::rc::Rc<dyn Fn(u64) -> Option<(u64, u8)>>,
+    ) -> Option<()> {
+        if self.bme
+            || self.terminal
+            || self.traduction.is_some()
+            || !self.placement().all(|(a, r, d)| lecture(a) == Some((r, d)))
+        {
+            return None;
+        }
+        self.traduction = Some(lecture);
+        Some(())
+    }
     pub fn dma(&self, addr: u64, n: usize, dir: u8) -> bool {
         self.bme
             && self.quarantaine == 0
@@ -73,9 +91,14 @@ impl Bus {
             && n > 0
             && addr.checked_add(n as u64 - 1).is_some_and(|fin| {
                 (addr / 4096..=fin / 4096).all(|p| {
-                    self.pages
-                        .get(&(p * 4096))
-                        .is_some_and(|m| m.0 & dir == dir && self.ram.contains_key(&m.1))
+                    self.pages.get(&(p * 4096)).is_some_and(|m| {
+                        m.0 & dir == dir
+                            && self.ram.contains_key(&m.1)
+                            && self
+                                .traduction
+                                .as_ref()
+                                .is_none_or(|l| l(p * 4096) == Some((m.1, m.0)))
+                    })
                 })
             })
     }

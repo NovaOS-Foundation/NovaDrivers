@@ -369,6 +369,7 @@ pub struct Cycle {
     port: Port,
     numero: u64,
     attente: Option<Irq>,
+    echeance: Option<(u64, u64)>,
 }
 impl Cycle {
     /// Après programmation des bases. Aucune reprise d'une file en vol.
@@ -384,6 +385,7 @@ impl Cycle {
             port,
             numero: 0,
             attente: None,
+            echeance: None,
         })
     }
     pub fn etat(&self) -> EtatFile {
@@ -399,14 +401,88 @@ impl Cycle {
     }
     fn pret(&self, b: Binding) -> Result<(), Erreur> {
         self.port.actif(b)?;
-        self.attente.is_none().then_some(()).ok_or(Erreur::Etat)
+        (self.attente.is_none() && self.echeance.is_none())
+            .then_some(())
+            .ok_or(Erreur::Etat)
+    }
+    /// Le délai est imposé par le profil appelant, en unités de son horloge
+    /// monotone. Aucun passage implicite en sondage en l'absence de livraison.
+    pub fn attendre_alx(&mut self, b: Binding, maintenant: u64, limite: u64) -> Result<(), Erreur> {
+        self.pret(b)?;
+        if self.port.profil != Profil::AlxB0 || limite <= maintenant {
+            return self.port.incertain();
+        }
+        self.echeance = Some((maintenant, limite));
+        Ok(())
+    }
+    pub fn reception_alx(
+        &mut self,
+        b: Binding,
+        maintenant: u64,
+        livraison: Option<(u64, u32)>,
+    ) -> Result<Option<Irq>, Erreur> {
+        self.port.actif(b)?;
+        let Some((avant, limite)) = self.echeance else {
+            return self.port.incertain();
+        };
+        if maintenant < avant || maintenant >= limite {
+            return self.port.incertain();
+        }
+        let Some((n, cause)) = livraison else {
+            self.echeance = Some((maintenant, limite));
+            return Ok(None);
+        };
+        if cause == 0 {
+            return self.port.incertain();
+        }
+        self.echeance = None;
+        self.signaler(b, n, cause).map(Some)
+    }
+    pub fn sonder(
+        &mut self,
+        b: Binding,
+        id: u32,
+        c: &mut impl super::phy::Canal,
+    ) -> Result<Lien, Erreur> {
+        self.pret(b)?;
+        let Some((statut, resolu)) = super::phy::liaison(self.port.profil, c, id) else {
+            return self.port.incertain();
+        };
+        match self.port.lien(b, statut, resolu) {
+            Ok(l) => Ok(l),
+            Err(_) => self.port.incertain(),
+        }
+    }
+    pub fn acquitter_lien_alx(
+        &mut self,
+        b: Binding,
+        n: u64,
+        mac: u32,
+        id: u32,
+        c: &mut impl super::phy::Canal,
+    ) -> Result<(), Erreur> {
+        self.port.actif(b)?;
+        if self.port.profil != Profil::AlxB0
+            || self.numero != n
+            || !self
+                .attente
+                .is_some_and(|i| i.lien && i.acquitter == Some(mac))
+            || super::phy::cause_lien_alx(c, id).is_none()
+        {
+            return self.port.incertain();
+        }
+        self.attente = None;
+        Ok(())
     }
     /// Numéro monotone de livraison par le courtier dans ce bail. Une IRQ
     /// ne donne ni crédit TX ni preuve de réception. Ne jamais écraser une
     /// cause encore ouverte par une seconde lecture potentiellement destructive.
     pub fn signaler(&mut self, b: Binding, n: u64, cause: u32) -> Result<Irq, Erreur> {
         self.port.actif(b)?;
-        if self.attente.is_some() || self.numero.checked_add(1) != Some(n) {
+        if self.echeance.is_some()
+            || self.attente.is_some()
+            || self.numero.checked_add(1) != Some(n)
+        {
             return self.port.incertain();
         }
         let irq = self.port.irq(b, cause)?;
@@ -419,6 +495,11 @@ impl Cycle {
         let Some(irq) = self.attente else {
             return self.port.incertain();
         };
+        // Une affirmation du client ne solde plus une cause PHY. Utiliser
+        // acquitter_lien_alx sous la garde du courtier.
+        if self.port.profil == Profil::AlxB0 && irq.lien {
+            return self.port.incertain();
+        }
         let attendu = if self.port.profil == Profil::AlxB0 {
             Acquit::Alx {
                 mac: irq.acquitter,
