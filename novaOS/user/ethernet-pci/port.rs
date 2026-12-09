@@ -453,6 +453,21 @@ impl Cycle {
             Err(_) => self.port.incertain(),
         }
     }
+    /// Exiger la concordance des annonces et de la résolution avant le MAC.
+    pub fn sonder_negocie(
+        &mut self,
+        b: Binding,
+        id: u32,
+        c: &mut impl super::phy::Canal,
+    ) -> Result<Lien, Erreur> {
+        self.pret(b)?;
+        self.port.lien = Lien::Coupe;
+        let Some(lien) = super::phy::negocie(self.port.profil, c, id) else {
+            return self.port.incertain();
+        };
+        self.port.lien = lien;
+        Ok(lien)
+    }
     pub fn acquitter_lien_alx(
         &mut self,
         b: Binding,

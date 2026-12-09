@@ -216,16 +216,32 @@ mod isole {
         for (i, v) in t[22..].iter_mut().enumerate() {
             *v = (i as u8) ^ (g as u8);
         }
-        send_for(config(5), g, &t, 2500)?;
-        if cas == 0 {
-            t[5] = 1;
-            t[11] = 2;
-            for v in &mut t[22..] {
-                *v ^= 0xa5;
+
+        for serie in 1u64..=if cas == 0 { 257 } else { 1 } {
+            t[22..30].copy_from_slice(&serie.to_le_bytes());
+            send_for(config(5), g, &t, 2500)?;
+            if cas == 0 {
+                let mut attendu = t;
+                attendu[5] = 1;
+                attendu[11] = 2;
+                for v in &mut attendu[22..] {
+                    *v ^= 0xa5;
+                }
+                exiger(recevoir(g)? == attendu)?;
             }
-            exiger(recevoir(g)? == t)?;
         }
         Ok(())
+    }
+
+    // Deux prêts publiés avant activation. La queue Intel commence à
+    // zéro. Ne pas dépendre de l'effet d'une première écriture RDT=0.
+    fn offrir(c: &mut Cycle, b: Binding, p: Profil, g: u64, cle: u64) -> Result<()> {
+        let d = moteur(c.preter_rx(b))?;
+        let mut r = Fil::neuf(9, g);
+        r.0[16..24].copy_from_slice(&d.serie.to_le_bytes());
+        r.0[24..40].copy_from_slice(&d.octets);
+        proposition(&mut r.0[40..], registres::producteur(p, false, d.index));
+        r.appel(cle)
     }
 
     pub(super) fn executer() -> Result<()> {
@@ -301,99 +317,123 @@ mod isole {
         plan.appel(cle)?;
         let mut cycle = moteur(Cycle::prendre(port, b))?;
         // Identité réservée à cette fixture, jamais utilisée pour sélectionner du matériel.
-        let lien = moteur(cycle.sonder(b, 0x12345670, &mut Dialogue { g, cle, intel }))?;
-        exiger(lien == Lien::Actif { mbits: 1000, duplex: true })?;
-        moteurs(p, g, cle, Some(lien))?;
-        let t = recevoir(g)?;
-        if config(7) != 0 {
-            exiger(Fil::neuf(2, g).appel(config(7)) == Err(DENIED))?;
-        }
-        let mut w = Fil::neuf(1, g);
-        let rx = moteur(cycle.preter_rx(b))?;
-        let tx = moteur(cycle.emettre(b, 0, &t, &mut w.0[48..108]))?;
-        exiger(tx.index == 0 && rx.index == 0 && tx.serie == 1 && rx.serie == 1)?;
-        w.0[16..32].copy_from_slice(&tx.octets);
-        w.0[32..48].copy_from_slice(&rx.octets);
-        proposition(&mut w.0[108..], registres::producteur(p, false, 0));
-        proposition(&mut w.0[116..], registres::producteur(p, true, 0));
-        w.appel(cle)?;
-        if cas == 1 {
-            return Err(REFUSED);
-        } // sortie prématurée avec prêt et TX en vol
-        if cas == 2 {
-            exiger(Fil::neuf(2, g - 1).appel(cle) == Err(REFUSED))?;
-            return exiger(Fil::neuf(2, g).appel(cle) == Err(REVOKED));
-        }
-        if !intel {
-            moteur(cycle.attendre_alx(b, 10, 12))?;
-        }
-        if cas == 3 {
-            exiger(!intel)?;
-            for t in [11u64, 12] {
-                let mut r = Fil::neuf(2, g);
-                r.appel(cle)?;
-                // Un consommateur qui avance ne livre aucune interruption.
-                exiger(
-                    r.0[16] == 1
-                        && r.0[17..120].iter().all(|&x| x == 0)
-                        && r.0[120..] == t.to_le_bytes(),
-                )?;
-                let evenement = cycle.reception_alx(b, t, None);
-                if t < 12 {
-                    exiger(moteur(evenement)?.is_none())?
-                } else {
-                    exiger(matches!(evenement, Err(silicium::Erreur::Quarantaine)))?
-                }
-            }
-            // Contre-épreuve locale, sans prétendre avoir livré une MSI.
-            exiger(cycle.reception_alx(b, 13, Some((1, 0x18000))).is_err())?;
-            exiger(cycle.sceller(b).is_none())?;
-            moteurs(p, g, cle, None)?;
-            exiger(Fil::neuf(3, g).appel(cle) == Err(REFUSED))?;
-            return exiger(Fil::neuf(2, g).appel(cle) == Err(REVOKED));
-        }
-        let mut r = Fil::neuf(2, g);
-        r.appel(cle)?;
-        let w = &r.0;
-        exiger(w[..16] == Fil::neuf(2, g).0[..16] && w[120..] == [0; 8])?;
-        let n = u64::from_le_bytes(w[112..120].try_into().unwrap());
-        let cause = u32::from_le_bytes(w[108..112].try_into().unwrap());
-        let irq = if intel {
-            moteur(cycle.signaler(b, n, cause))?
-        } else {
-            moteur(cycle.reception_alx(b, 11, Some((n, cause))))?.ok_or(REFUSED)?
-        };
-        exiger(irq.tx && irq.rx && !irq.lien && cycle.etat().tx == [0, 1])?;
-        moteur(cycle.acquitter(
-            b,
-            n,
-            if intel {
-                Acquit::LectureIcr
-            } else {
-                Acquit::Alx {
-                    mac: Some(cause),
-                    phy: false,
-                }
-            },
-        ))?;
-        let fin = if intel {
-            Completion::Intel {
-                index: 0,
-                serie: n,
-                dd: w[16..32].try_into().unwrap(),
-            }
-        } else {
-            exiger(w[18..32] == [0; 14])?;
-            Completion::Alx {
-                consommateur: u16::from_le_bytes(w[16..18].try_into().unwrap()),
-                serie: n,
-            }
-        };
-        exiger(moteur(cycle.completer(b, fin))? == 1)?;
+        let lien = moteur(cycle.sonder_negocie(b, 0x12345670, &mut Dialogue { g, cle, intel }))?;
         exiger(
-            moteur(cycle.recevoir(b, 0, n, w[32..48].try_into().unwrap(), &w[48..108]))?
-                == Rx::Trame(60),
+            lien == Lien::Actif {
+                mbits: 1000,
+                duplex: true,
+            },
         )?;
+        offrir(&mut cycle, b, p, g, cle)?;
+        offrir(&mut cycle, b, p, g, cle)?;
+        moteurs(p, g, cle, Some(lien))?;
+        let total = if cas == 0 { 257u64 } else { 1 };
+        let mut derniere = [0u8; 60];
+        for serie in 1..=total {
+            let t = recevoir(g)?;
+            exiger(t[22..30] == serie.to_le_bytes())?;
+            if serie == 1 && config(7) != 0 {
+                exiger(Fil::neuf(2, g).appel(config(7)) == Err(DENIED))?;
+            }
+            if serie > 1 {
+                offrir(&mut cycle, b, p, g, cle)?;
+            }
+            let mut w = Fil::neuf(1, g);
+            let tx = moteur(cycle.emettre(b, 0, &t, &mut w.0[48..108]))?;
+            let index = (serie - 1) as u8;
+            exiger(tx.index == index && tx.serie == serie)?;
+            w.0[16..32].copy_from_slice(&tx.octets);
+            w.0[32..40].copy_from_slice(&tx.serie.to_le_bytes());
+            proposition(&mut w.0[116..], registres::producteur(p, true, index));
+            w.appel(cle)?;
+            if cas == 1 {
+                return Err(REFUSED);
+            } // sortie prématurée avec prêt et TX en vol
+            if cas == 2 {
+                exiger(Fil::neuf(2, g - 1).appel(cle) == Err(REFUSED))?;
+                return exiger(Fil::neuf(2, g).appel(cle) == Err(REVOKED));
+            }
+            if !intel {
+                moteur(cycle.attendre_alx(b, 10 + 3 * (serie - 1), 12 + 3 * (serie - 1)))?;
+            }
+            if cas == 3 {
+                exiger(!intel)?;
+                for t in [11u64, 12] {
+                    let mut r = Fil::neuf(2, g);
+                    r.appel(cle)?;
+                    // Un consommateur qui avance ne livre aucune interruption.
+                    exiger(
+                        r.0[16] == 1
+                            && r.0[17..120].iter().all(|&x| x == 0)
+                            && r.0[120..] == t.to_le_bytes(),
+                    )?;
+                    let evenement = cycle.reception_alx(b, t, None);
+                    if t < 12 {
+                        exiger(moteur(evenement)?.is_none())?
+                    } else {
+                        exiger(matches!(evenement, Err(silicium::Erreur::Quarantaine)))?
+                    }
+                }
+                // Contre-épreuve locale, sans prétendre avoir livré une MSI.
+                exiger(cycle.reception_alx(b, 13, Some((1, 0x18000))).is_err())?;
+                exiger(cycle.sceller(b).is_none())?;
+                moteurs(p, g, cle, None)?;
+                exiger(Fil::neuf(3, g).appel(cle) == Err(REFUSED))?;
+                return exiger(Fil::neuf(2, g).appel(cle) == Err(REVOKED));
+            }
+            let mut r = Fil::neuf(2, g);
+            r.appel(cle)?;
+            let w = &r.0;
+            exiger(w[..16] == Fil::neuf(2, g).0[..16] && w[120..] == [0; 8])?;
+            let n = u64::from_le_bytes(w[112..120].try_into().unwrap());
+            let cause = u32::from_le_bytes(w[108..112].try_into().unwrap());
+            let irq = if intel {
+                moteur(cycle.signaler(b, n, cause))?
+            } else {
+                moteur(cycle.reception_alx(b, 11 + 3 * (serie - 1), Some((n, cause))))?
+                    .ok_or(REFUSED)?
+            };
+            exiger(irq.tx && irq.rx && !irq.lien && cycle.etat().tx == [serie - 1, serie])?;
+            moteur(cycle.acquitter(
+                b,
+                n,
+                if intel {
+                    Acquit::LectureIcr
+                } else {
+                    Acquit::Alx {
+                        mac: Some(cause),
+                        phy: false,
+                    }
+                },
+            ))?;
+            let fin = if intel {
+                Completion::Intel {
+                    index,
+                    serie,
+                    dd: w[16..32].try_into().unwrap(),
+                }
+            } else {
+                exiger(w[18..32] == [0; 14])?;
+                Completion::Alx {
+                    consommateur: u16::from_le_bytes(w[16..18].try_into().unwrap()),
+                    serie,
+                }
+            };
+            exiger(moteur(cycle.completer(b, fin))? == 1)?;
+            exiger(
+                moteur(cycle.recevoir(
+                    b,
+                    index,
+                    serie,
+                    w[32..48].try_into().unwrap(),
+                    &w[48..108],
+                ))? == Rx::Trame(60),
+            )?;
+            derniere.copy_from_slice(&w[48..108]);
+            if cas == 0 && serie < total {
+                send_for(config(5), g, &derniere, 2500)?;
+            }
+        }
         moteurs(p, g, cle, None)?;
         let soldes = cycle.sceller(b).ok_or(REFUSED)?;
         let mut fin = Fil::neuf(3, g);
@@ -405,7 +445,7 @@ mod isole {
         }
         fin.appel(cle)?;
         exiger(fin.appel(cle) == Err(REVOKED))?;
-        send_for(config(5), g, &w[48..108], 2500)
+        send_for(config(5), g, &derniere, 2500)
     }
 }
 #[cfg(bail_ram)]

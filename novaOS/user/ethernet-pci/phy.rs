@@ -41,10 +41,10 @@ pub fn donnee_lue(p: Profil, registre: u8, retour: u32) -> Result<Option<u16>, E
     let demande = commande(p, registre, None);
     let conforme = match p {
         Profil::AlxB0 => {
-            if retour & (1 << 27) != 0 {
+            if retour & ((1 << 27) | (1 << 23)) != 0 {
                 return Ok(None);
             }
-            // START peut être auto-effacé. Vérifier mode, horloge, opération et registre.
+            // Attendre BUSY et START effacés avant d’interpréter les données.
             let champs = (1 << 30) | (7 << 24) | (1 << 22) | (1 << 21) | (31 << 16);
             retour & champs == demande & champs
         }
@@ -79,11 +79,6 @@ pub trait Canal {
 fn mot(p: Profil, c: &mut impl Canal, r: u8) -> Option<u16> {
     let cmd = commande(p, r, None);
     let v = c.lire(r, cmd)?;
-    // Le chemin actif attend aussi l'effacement de START sur ALX.
-    // Ne pas confondre une requête relue avec une transaction terminée.
-    if p == Profil::AlxB0 && v & (1 << 23) != 0 {
-        return None;
-    }
     let d = donnee_lue(p, r, v).ok()??;
     (d != u16::MAX).then_some(d)
 }
@@ -121,4 +116,74 @@ pub(crate) fn cause_lien_alx(c: &mut impl Canal, id: u32) -> Option<()> {
     // Profil limité aux transitions de liaison. Une cause non expliquée
     // ou déjà consommée ne constitue pas un acquittement.
     (v != 0 && v & !0x0c00 == 0 && identite(p, c)? == id).then_some(())
+}
+
+/// Profil cuivre initial. L'identité et la page standard restent sous la
+/// garde du courtier. Aucune relance ni écriture de registre. Rejeter une
+/// résolution MAC/PHY sans mode commun correspondant ou interrompue en cours
+/// de lecture. L'échantillon ne garantit pas la persistance du lien.
+pub(crate) fn negocie(p: Profil, c: &mut impl Canal, id: u32) -> Option<crate::silicium::Lien> {
+    use crate::silicium::Lien;
+    if identite(p, c)? != id {
+        return None;
+    }
+    let b = [mot(p, c, 1)?, mot(p, c, 1)?];
+    // Une coupure mémorisée avant la première lecture est possible.
+    // Ne jamais ignorer une faute distante, même mémorisée.
+    if (b[0] | b[1]) & 0x10 != 0 || b[1] & 0x24 != 0x24 {
+        return None;
+    }
+    let bmcr = mot(p, c, 0)?;
+    let local = mot(p, c, 4)?;
+    let pair = mot(p, c, 5)?;
+    let gb = mot(p, c, 9)?;
+    let distant = mot(p, c, 10)?;
+    // Clause 22. AN actif, ni reset, boucle, veille, isolation, relance,
+    // collision forcée, test gigabit ni défaut maître/esclave.
+    if bmcr & 0xde80 != 0x1000
+        || gb & 0xe000 != 0
+        || distant & 0x8000 != 0
+        || local & 0x201f != 1
+        || pair & 0x601f != 0x4001
+    {
+        return None;
+    }
+    let commun = local & pair;
+    let (mbits, duplex) = if gb & 0x200 != 0 && distant & 0x800 != 0 {
+        if distant & 0x3000 != 0x3000 {
+            return None;
+        }
+        (1000, true)
+    } else if gb & 0x100 != 0 && distant & 0x400 != 0 {
+        return None; // 1000 half non pris en charge.
+    } else if commun & 0x100 != 0 {
+        (100, true)
+    } else if commun & 0x200 != 0 {
+        return None;
+    }
+    // T4
+    else if commun & 0x80 != 0 {
+        (100, false)
+    } else if commun & 0x40 != 0 {
+        (10, true)
+    } else if commun & 0x20 != 0 {
+        (10, false)
+    } else {
+        return None;
+    };
+    let resolu = match p {
+        Profil::AlxB0 => u32::from(mot(p, c, 17)?),
+        Profil::I219Tgp => c.statut_mac()?,
+        _ => return None,
+    };
+    let lien = crate::silicium::lien(p, b, resolu).ok()?;
+    // Une seule lecture finale pour conserver la coupure mémorisée pendant
+    // le dialogue. Une seconde lecture pourrait l'effacer.
+    if lien != (Lien::Actif { mbits, duplex })
+        || identite(p, c)? != id
+        || mot(p, c, 1)? & 0x34 != 0x24
+    {
+        return None;
+    }
+    Some(lien)
 }
