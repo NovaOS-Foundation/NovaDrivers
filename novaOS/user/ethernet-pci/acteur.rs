@@ -345,7 +345,10 @@ mod isole {
                     exiger(matches!(evenement, Err(silicium::Erreur::Quarantaine)))?
                 }
             }
+            // Contre-épreuve locale, sans prétendre avoir livré une MSI.
+            exiger(cycle.reception_alx(b, 13, Some((1, 0x18000))).is_err())?;
             exiger(cycle.sceller(b).is_none())?;
+            moteurs(p, g, cle, None)?;
             exiger(Fil::neuf(3, g).appel(cle) == Err(REFUSED))?;
             return exiger(Fil::neuf(2, g).appel(cle) == Err(REVOKED));
         }
