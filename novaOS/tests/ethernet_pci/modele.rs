@@ -217,3 +217,19 @@ impl Nic {
         }
     }
 }
+
+impl Bus {
+    /// Lecture du modèle indépendant, sans reconstruire le résultat à partir
+    /// de la carte annoncée par le pilote.
+    pub fn traductions(&self) -> impl Iterator<Item = (u64, u8)> + '_ {
+        self.pages
+            .iter()
+            .map(|(&addr, (droits, _))| (addr, *droits))
+    }
+}
+impl Nic {
+    pub fn consommateur_alx(&self) -> u16 {
+        assert!(!self.intel);
+        u16::from(self.tx)
+    }
+}

@@ -332,3 +332,156 @@ impl Port {
         Ok(self.etat)
     }
 }
+
+/// Parcours privé commun TGP/ALX. Les observations sont fournies par le
+/// courtier sous exclusion. Aucune de ces valeurs ne vaut titre de plateforme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EtatFile {
+    pub phase: Etat,
+    pub lien: Lien,
+    pub tx: [u64; 2],
+    pub rx: [u64; 2],
+    pub derniere_irq: u64,
+    pub en_attente: Option<Irq>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Acquit {
+    LectureIcr,
+    /// Valeur W1C effectivement acquittée. Pour un événement de lien,
+    /// la source PHY doit également avoir été traitée.
+    Alx {
+        mac: Option<u32>,
+        phy: bool,
+    },
+}
+pub enum Completion<'a> {
+    Intel {
+        index: u8,
+        serie: u64,
+        dd: &'a [u8; 16],
+    },
+    Alx {
+        consommateur: u16,
+        serie: u64,
+    },
+}
+pub struct Cycle {
+    port: Port,
+    numero: u64,
+    attente: Option<Irq>,
+}
+impl Cycle {
+    /// Après programmation des bases. Aucune reprise d'une file en vol.
+    pub fn prendre(port: Port, b: Binding) -> Result<Self, Erreur> {
+        port.actif(b)?;
+        if !matches!(port.profil, Profil::I219Tgp | Profil::AlxB0)
+            || port.prod_tx != 0
+            || port.prod_rx != 0
+        {
+            return Err(Erreur::Etat);
+        }
+        Ok(Self {
+            port,
+            numero: 0,
+            attente: None,
+        })
+    }
+    pub fn etat(&self) -> EtatFile {
+        let p = &self.port;
+        EtatFile {
+            phase: p.etat,
+            lien: p.lien,
+            tx: [p.cons_tx, p.prod_tx],
+            rx: [p.cons_rx, p.prod_rx],
+            derniere_irq: self.numero,
+            en_attente: self.attente,
+        }
+    }
+    fn pret(&self, b: Binding) -> Result<(), Erreur> {
+        self.port.actif(b)?;
+        self.attente.is_none().then_some(()).ok_or(Erreur::Etat)
+    }
+    /// Numéro monotone de livraison par le courtier dans ce bail. Une IRQ
+    /// ne donne ni crédit TX ni preuve de réception. Ne jamais écraser une
+    /// cause encore ouverte par une seconde lecture potentiellement destructive.
+    pub fn signaler(&mut self, b: Binding, n: u64, cause: u32) -> Result<Irq, Erreur> {
+        self.port.actif(b)?;
+        if self.attente.is_some() || self.numero.checked_add(1) != Some(n) {
+            return self.port.incertain();
+        }
+        let irq = self.port.irq(b, cause)?;
+        self.numero = n;
+        self.attente = Some(irq);
+        Ok(irq)
+    }
+    pub fn acquitter(&mut self, b: Binding, n: u64, fait: Acquit) -> Result<(), Erreur> {
+        self.port.actif(b)?;
+        let Some(irq) = self.attente else {
+            return self.port.incertain();
+        };
+        let attendu = if self.port.profil == Profil::AlxB0 {
+            Acquit::Alx {
+                mac: irq.acquitter,
+                phy: irq.lien,
+            }
+        } else {
+            Acquit::LectureIcr
+        };
+        if n != self.numero || fait != attendu {
+            return self.port.incertain();
+        }
+        self.attente = None;
+        Ok(())
+    }
+    pub fn lien(&mut self, b: Binding, bmsr: [u16; 2], resolu: u32) -> Result<Lien, Erreur> {
+        self.pret(b)?;
+        self.port.lien(b, bmsr, resolu)
+    }
+    pub fn emettre(
+        &mut self,
+        b: Binding,
+        coupon: u8,
+        trame: &[u8],
+        tampon: &mut [u8],
+    ) -> Result<Descripteur, Erreur> {
+        self.pret(b)?;
+        self.port.emettre(b, coupon, trame, tampon)
+    }
+    pub fn completer(&mut self, b: Binding, c: Completion<'_>) -> Result<u8, Erreur> {
+        self.pret(b)?;
+        match (self.port.profil, c) {
+            (Profil::I219Tgp, Completion::Intel { index, serie, dd }) => {
+                self.port.dd_intel(b, index, serie, dd)
+            }
+            (
+                Profil::AlxB0,
+                Completion::Alx {
+                    consommateur,
+                    serie,
+                },
+            ) => self.port.cons_alx(b, consommateur, serie),
+            _ => self.port.incertain(),
+        }
+    }
+    pub fn preter_rx(&mut self, b: Binding) -> Result<Descripteur, Erreur> {
+        self.pret(b)?;
+        self.port.preter_rx(b)
+    }
+    pub fn recevoir(
+        &mut self,
+        b: Binding,
+        index: u8,
+        serie: u64,
+        desc: &[u8; 16],
+        copie: &[u8],
+    ) -> Result<Rx, Erreur> {
+        self.pret(b)?;
+        self.port.recevoir(b, index, serie, desc, copie)
+    }
+    /// Transfert du solde au courtier. La restitution exige encore ses
+    /// preuves privilégiées (drainage, invalidations, prêts, garde continue).
+    pub fn sceller(self, b: Binding) -> Option<[u64; 2]> {
+        self.pret(b).ok()?;
+        self.port.sceller_rx(b)
+    }
+}

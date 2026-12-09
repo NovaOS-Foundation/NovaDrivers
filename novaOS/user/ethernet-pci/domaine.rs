@@ -74,3 +74,36 @@ impl Carte {
         Ok(())
     }
 }
+
+impl Carte {
+    /// Ordre canonique du contrat privé. Aucune allocation et aucune
+    /// écriture. Une entrée par page, y compris les fins d'anneau réservées.
+    pub fn pages(
+        &self,
+        profil: Profil,
+    ) -> Result<impl Iterator<Item = (u64, Sens)> + use<>, Erreur> {
+        self.verifier(profil)?;
+        Ok([
+            Some(self.tx),
+            Some(self.rx),
+            self.retours,
+            Some(self.donnees_tx),
+            Some(self.donnees_rx),
+        ]
+        .into_iter()
+        .flatten()
+        .flat_map(|r| (0..r.pages).map(move |i| (r.base + u64::from(i) * PAGE as u64, r.sens))))
+    }
+    /// Exige la totalité des pages et des droits, sans trou, doublon ou
+    /// plage supplémentaire. Le courtier vérifie séparément la RAM physique.
+    pub fn correspond(
+        &self,
+        profil: Profil,
+        releve: impl IntoIterator<Item = (u64, Sens)>,
+    ) -> Result<(), Erreur> {
+        self.pages(profil)?
+            .eq(releve)
+            .then_some(())
+            .ok_or(Erreur::Dma)
+    }
+}
