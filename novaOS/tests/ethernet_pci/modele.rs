@@ -12,6 +12,7 @@ pub struct Bus {
     pub bme: bool,
     pub en_vol: usize,
     pub quarantaine: usize,
+    terminal: bool,
 }
 impl Bus {
     pub fn nouveau(intel: bool) -> Self {
@@ -30,6 +31,7 @@ impl Bus {
             bme: false,
             en_vol: 0,
             quarantaine: 0,
+            terminal: false,
         };
         for (addr, n, perms) in [
             (0x1000, 1, if intel { 3 } else { 1 }),
@@ -77,9 +79,18 @@ impl Bus {
                 })
             })
     }
+    /// Perte définitive de la garde. Cette décision du courtier ne peut
+    /// pas être annulée par des acquittements tardifs du bus.
+    pub fn isoler(&mut self) {
+        self.terminal = true;
+        self.bme = false;
+        self.quarantaine = self.pages.len();
+    }
+    /// Une attente de drainage seule peut encore être soldée si le même
+    /// propriétaire garde le contrôle et observe ensuite les deux fins.
     pub fn retirer(&mut self, achevement: bool, invalidation: bool) -> bool {
         self.bme = false;
-        if self.quarantaine != 0 || self.en_vol != 0 || !achevement || !invalidation {
+        if self.terminal || self.en_vol != 0 || !achevement || !invalidation {
             self.quarantaine = self.pages.len();
             return false;
         }
