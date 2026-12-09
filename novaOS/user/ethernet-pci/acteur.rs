@@ -122,9 +122,11 @@ mod isole {
     use super::runtime::*;
     use ethernet_pci::{
         domaine::{Carte, Region, Sens::*},
+        phy,
         port::{Acquit, Completion, Cycle, Port},
+        registres,
         selection::{self, Profil, Selection},
-        silicium::{Lien, Rx},
+        silicium::{self, Lien, Rx},
     };
     use ethernet_v1::Binding;
 
@@ -150,6 +152,56 @@ mod isole {
     }
     fn moteur<T>(r: core::result::Result<T, ethernet_pci::silicium::Erreur>) -> Result<T> {
         r.map_err(|_| REFUSED)
+    }
+    fn entier(w: &[u8], i: usize) -> u32 {
+        u32::from_le_bytes(w[i..i + 4].try_into().unwrap())
+    }
+    fn proposition(w: &mut [u8], e: registres::Ecriture) {
+        w[..2].copy_from_slice(&e.offset.to_le_bytes());
+        w[2] = e.bits;
+        w[4..8].copy_from_slice(&e.valeur.to_le_bytes());
+    }
+    fn moteurs(p: Profil, g: u64, cle: u64, lien: Option<Lien>) -> Result<()> {
+        let mut w = Fil::neuf(if lien.is_some() { 7 } else { 8 }, g);
+        for i in 0..=4 {
+            let champ = match lien {
+                Some(l) => moteur(registres::moteurs(p, l, i))?,
+                None => registres::arret(p, i),
+            };
+            let Some(c) = champ else { return w.appel(cle) };
+            exiger(i < 4)?;
+            let a = 16 + 12 * i;
+            w.0[a..a + 2].copy_from_slice(&c.offset.to_le_bytes());
+            w.0[a + 4..a + 8].copy_from_slice(&c.masque.to_le_bytes());
+            w.0[a + 8..a + 12].copy_from_slice(&c.bits.to_le_bytes());
+        }
+        Err(REFUSED)
+    }
+    struct Dialogue {
+        g: u64,
+        cle: u64,
+        intel: bool,
+    }
+    impl Dialogue {
+        fn question(&self, reg: u32, cmd: u32) -> Option<u32> {
+            let mut w = Fil::neuf(6, self.g);
+            w.0[16..20].copy_from_slice(&reg.to_le_bytes());
+            w.0[20..24].copy_from_slice(&cmd.to_le_bytes());
+            w.appel(self.cle).ok()?;
+            Some(entier(&w.0, 24))
+        }
+    }
+    impl phy::Canal for Dialogue {
+        fn lire(&mut self, _: u8, commande: u32) -> Option<u32> {
+            self.question(if self.intel { 0x20 } else { 0x1414 }, commande)
+        }
+        fn statut_mac(&mut self) -> Option<u32> {
+            if self.intel {
+                self.question(8, 0)
+            } else {
+                None
+            }
+        }
     }
     fn recevoir(g: u64) -> Result<[u8; 60]> {
         let m = receive_for(config(6), 2500)?;
@@ -224,26 +276,34 @@ mod isole {
             donnees_tx: region(0x100000, 128, Lire),
             donnees_rx: region(0x200000, 128, Ecrire),
         };
+        let mut mac = Fil::neuf(4, g);
+        let [a, z] = registres::registres_station(p).map(u32::from);
+        mac.0[16..20].copy_from_slice(&a.to_le_bytes());
+        mac.0[20..24].copy_from_slice(&z.to_le_bytes());
+        mac.appel(cle)?;
+        let station = moteur(silicium::station(p, entier(&mac.0, 24), entier(&mac.0, 28)))?;
         let mut port = moteur(Port::ouvrir(
             p,
             b,
             carte,
-            [2, 0, 0, 0, 0, 1],
+            station,
             [2, 0, 0, 0, 0, 2],
             0x88b5,
         ))?;
-        // Calcul du plan de bases et décodage de deux BMSR de fixture. Aucun MDIO réel.
-        for i in 0..=10 {
-            exiger(moteur(port.configuration_anneaux(b, i))?.is_some() == (i < 10))?;
+        let mut plan = Fil::neuf(5, g);
+        for i in 0..10 {
+            proposition(
+                &mut plan.0[16 + i * 8..],
+                moteur(port.configuration_anneaux(b, i))?.ok_or(REFUSED)?,
+            );
         }
+        exiger(moteur(port.configuration_anneaux(b, 10))?.is_none())?;
+        plan.appel(cle)?;
         let mut cycle = moteur(Cycle::prendre(port, b))?;
-        exiger(
-            moteur(cycle.lien(b, [0, 0x24], if intel { 0x83 } else { 0xa800 }))?
-                == Lien::Actif {
-                    mbits: 1000,
-                    duplex: true,
-                },
-        )?;
+        // Identité réservée à cette fixture, jamais utilisée pour sélectionner du matériel.
+        let lien = moteur(cycle.sonder(b, 0x12345670, &mut Dialogue { g, cle, intel }))?;
+        exiger(lien == Lien::Actif { mbits: 1000, duplex: true })?;
+        moteurs(p, g, cle, Some(lien))?;
         let t = recevoir(g)?;
         if config(7) != 0 {
             exiger(Fil::neuf(2, g).appel(config(7)) == Err(DENIED))?;
@@ -254,6 +314,8 @@ mod isole {
         exiger(tx.index == 0 && rx.index == 0 && tx.serie == 1 && rx.serie == 1)?;
         w.0[16..32].copy_from_slice(&tx.octets);
         w.0[32..48].copy_from_slice(&rx.octets);
+        proposition(&mut w.0[108..], registres::producteur(p, false, 0));
+        proposition(&mut w.0[116..], registres::producteur(p, true, 0));
         w.appel(cle)?;
         if cas == 1 {
             return Err(REFUSED);
@@ -262,13 +324,42 @@ mod isole {
             exiger(Fil::neuf(2, g - 1).appel(cle) == Err(REFUSED))?;
             return exiger(Fil::neuf(2, g).appel(cle) == Err(REVOKED));
         }
+        if !intel {
+            moteur(cycle.attendre_alx(b, 10, 12))?;
+        }
+        if cas == 3 {
+            exiger(!intel)?;
+            for t in [11u64, 12] {
+                let mut r = Fil::neuf(2, g);
+                r.appel(cle)?;
+                // Un consommateur qui avance ne livre aucune interruption.
+                exiger(
+                    r.0[16] == 1
+                        && r.0[17..120].iter().all(|&x| x == 0)
+                        && r.0[120..] == t.to_le_bytes(),
+                )?;
+                let evenement = cycle.reception_alx(b, t, None);
+                if t < 12 {
+                    exiger(moteur(evenement)?.is_none())?
+                } else {
+                    exiger(matches!(evenement, Err(silicium::Erreur::Quarantaine)))?
+                }
+            }
+            exiger(cycle.sceller(b).is_none())?;
+            exiger(Fil::neuf(3, g).appel(cle) == Err(REFUSED))?;
+            return exiger(Fil::neuf(2, g).appel(cle) == Err(REVOKED));
+        }
         let mut r = Fil::neuf(2, g);
         r.appel(cle)?;
         let w = &r.0;
         exiger(w[..16] == Fil::neuf(2, g).0[..16] && w[120..] == [0; 8])?;
         let n = u64::from_le_bytes(w[112..120].try_into().unwrap());
         let cause = u32::from_le_bytes(w[108..112].try_into().unwrap());
-        let irq = moteur(cycle.signaler(b, n, cause))?;
+        let irq = if intel {
+            moteur(cycle.signaler(b, n, cause))?
+        } else {
+            moteur(cycle.reception_alx(b, 11, Some((n, cause))))?.ok_or(REFUSED)?
+        };
         exiger(irq.tx && irq.rx && !irq.lien && cycle.etat().tx == [0, 1])?;
         moteur(cycle.acquitter(
             b,
@@ -300,10 +391,15 @@ mod isole {
             moteur(cycle.recevoir(b, 0, n, w[32..48].try_into().unwrap(), &w[48..108]))?
                 == Rx::Trame(60),
         )?;
+        moteurs(p, g, cle, None)?;
         let soldes = cycle.sceller(b).ok_or(REFUSED)?;
         let mut fin = Fil::neuf(3, g);
         fin.0[16..24].copy_from_slice(&soldes[0].to_le_bytes());
         fin.0[24..32].copy_from_slice(&soldes[1].to_le_bytes());
+        if cas == 4 {
+            exiger(fin.appel(cle) == Err(REFUSED))?;
+            return exiger(fin.appel(cle) == Err(REVOKED));
+        }
         fin.appel(cle)?;
         exiger(fin.appel(cle) == Err(REVOKED))?;
         send_for(config(5), g, &w[48..108], 2500)
