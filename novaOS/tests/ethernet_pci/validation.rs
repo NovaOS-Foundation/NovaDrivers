@@ -729,6 +729,7 @@ fn production_double_privee_et_perte_de_preuve() {
 }
 
 mod test_prise;
+mod fin_bail;
 
 #[test]
 fn scellement_rx_sans_restitution_implicite() {

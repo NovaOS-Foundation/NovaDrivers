@@ -179,3 +179,87 @@ impl Prise {
         }
     }
 }
+
+/// Photographie comparable du gestionnaire. Aucun droit transférable.
+/// Les champs privés empêchent de la fabriquer à partir d'un bilan du pilote.
+#[derive(PartialEq, Eq)]
+pub struct FinMasquee {
+    bail: Bail,
+    sequence: u64,
+    solde: Solde,
+    pci: (u32, u32),
+    commande: u16,
+    valeur: u32,
+    mac: [u32; 10],
+    anneaux: Option<u16>,
+}
+
+impl FinMasquee {
+    /// Après restitution du port, comparer uniquement les données détenues
+    /// sous exclusion. Aucune nouvelle lecture de PHY ou de registre.
+    pub fn concorde(&self, bail: Bail, sequence: u64, solde: Solde) -> bool {
+        self.bail == bail && self.sequence == sequence && self.solde == solde
+    }
+}
+
+/// Corroboration privée du gestionnaire pour les deux ports maintenus sous
+/// masque INTx. Aucune commande, acquisition, admission ou libération ici.
+/// La séquence attendue provient du gestionnaire après invalidations, le solde
+/// indépendant de son registre. Les bornes RX annoncées ne peuvent que refuser.
+/// Ne pas réutiliser le dialogue ALX historique qui simulait un changement INTx.
+pub fn confirmer_fin_masquee(
+    s: &impl Garde,
+    b: Bail,
+    sequence: u64,
+    rx: [u64; 2],
+) -> Option<FinMasquee> {
+    let [consomme, produit] = rx;
+    // Le contrat courant encode l'écart de la file FIFO sur huit bits.
+    if produit.checked_sub(consomme)? > u64::from(u8::MAX) {
+        return None;
+    }
+    let attendu = Solde {
+        consomme,
+        produit,
+        autres: 0,
+    };
+    let observer = || {
+        if debut(s, b)? != sequence || !s.exclusive(b) || s.apres_revocation(b)? != attendu {
+            return None;
+        }
+        let (seq, valeur, pci) = lire(s, b, true)?;
+        let commande = s.commande()?;
+        if seq != sequence || commande & 0x407 != 0x402 || s.identite_phy()? != b.phy {
+            return None;
+        }
+        let anneaux = match b.profil {
+            // Le bit d'horloge de FFLT_DBG ne solde pas les anneaux PCH.
+            // Une vidange requise, absente ou incertaine interdit le retour.
+            Variante::Tgp if valeur & 32 != 0 => Some(s.anneaux_pch().filter(|v| v & 0x100 == 0)?),
+            Variante::Alx if valeur == u32::from(commande) => None,
+            _ => return None,
+        };
+        let mac = super::mac_au_repos(s, b)?;
+        if lire(s, b, true)? != (seq, valeur, pci)
+            || s.commande()? != commande
+            || s.identite_phy()? != b.phy
+            || !s.exclusive(b)
+            || s.apres_revocation(b)? != attendu
+            || debut(s, b)? != sequence
+        {
+            return None;
+        }
+        Some(FinMasquee {
+            bail: b,
+            sequence,
+            solde: attendu,
+            pci,
+            commande,
+            valeur,
+            mac,
+            anneaux,
+        })
+    };
+    let premier = observer()?;
+    (premier == observer()?).then_some(premier)
+}
