@@ -423,7 +423,7 @@ mod isole {
             }
         }
         let soldes = cycle
-            .arreter_et_sceller_ram(b, |ordre| transmettre(cle, ordre))?
+            .arreter_series_ram(b, total, |ordre| transmettre(cle, ordre))?
             .ok_or(REFUSED)?;
         let mut fin = Fil::neuf(3, g);
         fin.0[16..24].copy_from_slice(&soldes[0].to_le_bytes());

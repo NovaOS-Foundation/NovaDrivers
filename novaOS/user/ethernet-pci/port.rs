@@ -805,6 +805,29 @@ pub mod remise_ram {
             Ok(retour(&w, &r, n).then_some(self))
         }
 
+        /// Profil strict de l'acteur isolé seulement. Deux prêts initiaux,
+        /// puis un prêt avant chaque série suivante. Une livraison IRQ par
+        /// série dans ce protocole RAM. Ces comptes absolus ne rebouclent pas
+        /// avec les indices matériels. Garder la demande d'arrêt du bon bail
+        /// même si le rapprochement interdit de proposer le moindre solde.
+        pub fn arreter_series_ram<E>(
+            self,
+            b: Binding,
+            series: u64,
+            transport: impl FnOnce([u8; 128]) -> Result<([u8; 128], u64), E>,
+        ) -> Result<Option<[u64; 2]>, E> {
+            let avant = self.etat();
+            let solde = self.arreter_et_sceller_ram(b, transport)?;
+            Ok(solde.filter(|rx| {
+                series != 0
+                    && avant.tx == [series, series]
+                    && avant.derniere_irq == series
+                    && avant.rx == *rx
+                    && rx[0] == series
+                    && series.checked_add(1) == Some(rx[1])
+            }))
+        }
+
         /// Consommer le cycle même si le retour manque. Dans ce profil RAM
         /// époque et incarnation portent la même génération. Seul un arrêt
         /// corrélé permet de proposer les soldes au courtier. Celui-ci garde
