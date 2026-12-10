@@ -93,7 +93,7 @@ pub(crate) fn liaison(p: Profil, c: &mut impl Canal, id: u32) -> Option<([u16; 2
     // BMSR peut mémoriser une coupure. Seule la deuxième lecture décrit
     // le lien courant. Ne pas réutiliser une ancienne résolution de vitesse.
     let b = [mot(p, c, 1)?, mot(p, c, 1)?];
-    if (b[0] | b[1]) & 0x10 != 0 {
+    if crate::silicium::faute_distante(b) {
         return None;
     }
     let resolu = if b[1] & 0x24 != 0x24 {
@@ -138,7 +138,7 @@ pub(crate) fn negocie(p: Profil, c: &mut impl Canal, id: u32) -> Option<crate::s
     let b = [mot(p, c, 1)?, mot(p, c, 1)?];
     // Une coupure mémorisée avant la première lecture est possible.
     // Ne jamais ignorer une faute distante, même mémorisée.
-    if (b[0] | b[1]) & 0x10 != 0 || b[1] & 0x24 != 0x24 {
+    if crate::silicium::faute_distante(b) || b[1] & 0x24 != 0x24 {
         return None;
     }
     let bmcr = mot(p, c, 0)?;

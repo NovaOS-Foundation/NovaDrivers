@@ -178,7 +178,12 @@ impl Port {
     pub fn lien(&mut self, bail: Binding, bmsr: [u16; 2], resolu: u32) -> Result<Lien, Erreur> {
         self.actif(bail)?;
         self.lien = Lien::Coupe;
-        self.lien = silicium::lien(self.profil, bmsr, resolu)?;
+        self.lien = match silicium::lien(self.profil, bmsr, resolu) {
+            // Les prêts restent en compte. Un nouvel échantillon favorable
+            // ne peut pas rouvrir ce bail après une faute distante.
+            Err(Erreur::Quarantaine) => return self.incertain(),
+            autre => autre?,
+        };
         Ok(self.lien)
     }
 

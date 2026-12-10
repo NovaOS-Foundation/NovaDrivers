@@ -63,9 +63,19 @@ pub fn station(profil: Profil, premier: u32, second: u32) -> Result<[u8; 6], Err
     Ok(mac)
 }
 
+// Clause 22, BMSR bit 4. Une faute mémorisée reste significative même
+// si la seconde lecture annonce un lien rétabli. FFFF est une lecture
+// invalide, traitée séparément, et ne suffit pas à identifier une faute.
+pub(crate) fn faute_distante(bmsr: [u16; 2]) -> bool {
+    bmsr.iter().any(|&v| v != u16::MAX && v & 0x10 != 0)
+}
+
 /// BMSR lu deux fois par le détenteur du PHY (latch bas). Le second échantillon
 /// est contemporain du PSSR ALX ou de STATUS Intel. Le PHY est en auto-négociation.
 pub fn lien(profil: Profil, bmsr: [u16; 2], resolu: u32) -> Result<Lien, Erreur> {
+    if matches!(profil, Profil::I219Tgp | Profil::AlxB0) && faute_distante(bmsr) {
+        return Err(Erreur::Quarantaine);
+    }
     if bmsr.contains(&0xffff) || resolu == u32::MAX {
         return Err(Erreur::Identite);
     }
