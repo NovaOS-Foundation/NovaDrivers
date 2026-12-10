@@ -195,6 +195,7 @@ impl Bus {
 pub struct Nic {
     pub intel: bool,
     regs: BTreeMap<u16, u32>,
+    charge: Option<[u32; 9]>,
     pub cause: u32,
     tx: u8,
     rx: u8,
@@ -209,6 +210,7 @@ impl Nic {
         Self {
             intel,
             regs: BTreeMap::new(),
+            charge: None,
             cause: 0,
             tx: 0,
             rx: 0,
@@ -248,7 +250,30 @@ impl Nic {
         if let Some(i) = self.producteurs().iter().position(|&o| o == off) {
             self.publications[i] = self.publications[i].and_then(|n| n.checked_add(1));
         }
+        // L'impulsion ALX fige les neuf paramètres présents à cet instant.
+        // Une relecture de 1534 ne prouverait pas la prise en compte du lot.
+        if !self.intel && off == 0x1534 {
+            self.charge = None;
+            if val == 1 {
+                let mut image = [0; 9];
+                for (v, o) in image.iter_mut().zip([
+                    0x1544, 0x1580, 0x1584, 0x1540, 0x1550, 0x1560, 0x1564, 0x1568, 0x1578,
+                ]) {
+                    let Some(&x) = self.regs.get(&o) else { return };
+                    *v = x;
+                }
+                self.charge = Some(image);
+            }
+        }
         self.regs.insert(off, val);
+    }
+    pub fn configuration_lue(&self, off: u16) -> Option<u32> {
+        (off != 0x1534)
+            .then(|| self.regs.get(&off).copied())
+            .flatten()
+    }
+    pub fn charge_alx(&self) -> Option<[u32; 9]> {
+        self.charge
     }
     pub fn bases_valides(&self) -> bool {
         let required: &[(u16, u32)] = if self.intel {
@@ -277,6 +302,7 @@ impl Nic {
             ]
         };
         required.iter().all(|(k, v)| self.regs.get(k) == Some(v))
+            && (self.intel || self.charge == Some(core::array::from_fn(|i| required[i].1)))
     }
     pub fn transmettre(&mut self, b: &mut Bus) -> Vec<u8> {
         let base = if self.intel { 0x3800 } else { 0x1580 };
