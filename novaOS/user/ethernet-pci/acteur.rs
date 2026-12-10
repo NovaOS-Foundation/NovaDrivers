@@ -372,7 +372,7 @@ mod isole {
             let mut r = Fil::neuf(2, g);
             r.appel(cle)?;
             let w = &r.0;
-            exiger(w[..16] == Fil::neuf(2, g).0[..16] && w[120..] == [0; 8])?;
+            exiger(remise_ram::echo_avant_irq(p, g, serie, &tx.octets, &t, w))?;
             let n = u64::from_le_bytes(w[112..120].try_into().unwrap());
             let cause = u32::from_le_bytes(w[108..112].try_into().unwrap());
             let irq = if intel {

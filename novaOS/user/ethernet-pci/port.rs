@@ -644,6 +644,46 @@ pub mod remise_ram {
         }
     }
 
+    /// Écho privé à un seul TX en vol. Contrôler le retour complet avant
+    /// de reconnaître une IRQ ou de solder un crédit. Hors de ce banc une
+    /// réception quelconque ne doit évidemment pas être un écho du TX.
+    pub fn echo_avant_irq(
+        profil: Profil,
+        generation: u64,
+        serie: u64,
+        tx: &[u8; 16],
+        trame: &[u8; 60],
+        w: &[u8; 128],
+    ) -> bool {
+        if generation == 0 || serie == 0 || w[..8] != [2, 0, 0, 0, 0, 0, 0, 0]
+            || w[8..16] != generation.to_le_bytes() || w[48..108] != trame[..]
+            || w[112..120] != serie.to_le_bytes() || w[120..] != [0; 8]
+        {
+            return false;
+        }
+        let mut rx = [0; 16];
+        let mut fin = [0; 16];
+        let cause: u32 = match profil {
+            Profil::I219Tgp => {
+                fin = *tx;
+                fin[12] = 1;
+                rx[8] = 3;
+                rx[12] = 60;
+                0x81
+            }
+            Profil::AlxB0 => {
+                fin[0] = (serie % 256) as u8;
+                let index = ((serie - 1) % 256) as u16;
+                rx[2..4].copy_from_slice(&((index << 4) | 1).to_le_bytes());
+                rx[12] = 64;
+                rx[15] = 128;
+                0x18000
+            }
+            _ => return false,
+        };
+        w[16..32] == fin && w[32..48] == rx && w[108..112] == cause.to_le_bytes()
+    }
+
     /// Quatre champs au plus dans le contrat privé actuel (ALX en utilise quatre).
     pub fn commande(p: Profil, g: u64, lien: Option<Lien>) -> Option<[u8; 128]> {
         if !matches!(p, Profil::I219Tgp | Profil::AlxB0) || g == 0 {
