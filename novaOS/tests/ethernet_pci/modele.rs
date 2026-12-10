@@ -16,6 +16,11 @@ pub struct Bus {
     pub en_vol: usize,
     pub quarantaine: usize,
     terminal: bool,
+    // Trace RAM indépendante des journaux du pilote. Les quatre dernières
+    // mutations couvrent un pas TX+RX sérialisé avant rapprochement.
+    // Tout retard supérieur ou débordement retire la preuve.
+    rang: Option<u64>,
+    mutations: std::collections::VecDeque<(u64, Vec<u8>)>,
     traduction: Option<std::rc::Rc<dyn Fn(u64) -> Option<(u64, u8)>>>,
 }
 impl Bus {
@@ -36,6 +41,8 @@ impl Bus {
             en_vol: 0,
             quarantaine: 0,
             terminal: false,
+            rang: Some(0),
+            mutations: Default::default(),
             traduction: None,
         };
         for (addr, n, perms) in [
@@ -107,6 +114,23 @@ impl Bus {
         let page = self.ram.get_mut(&pa).unwrap();
         let k = (addr & 4095) as usize;
         page[k..k + data.len()].copy_from_slice(data);
+        // cpu est aussi le passage unique des écritures de la NIC.
+        if (0x1000..0x4000).contains(&addr) {
+            self.rang = self.rang.and_then(|n| n.checked_add(1));
+            if self.mutations.len() == 4 {
+                self.mutations.pop_front();
+            }
+            self.mutations.push_back((addr, data.to_vec()));
+        }
+    }
+    pub fn rang_anneaux(&self) -> Option<u64> {
+        self.rang
+    }
+    pub fn mutation(&self, rang: u64) -> Option<(u64, &[u8])> {
+        let recul = usize::try_from(self.rang?.checked_sub(rang)?).ok()?;
+        let i = self.mutations.len().checked_sub(recul.checked_add(1)?)?;
+        let (a, v) = self.mutations.get(i)?;
+        Some((*a, v))
     }
     pub fn copie(&self, addr: u64, n: usize) -> Vec<u8> {
         let k = (addr & 4095) as usize;
@@ -178,6 +202,7 @@ pub struct Nic {
     // Observateur du modèle, indépendant des curseurs et déclarations du pilote.
     // Les tours complets ne sont pas un champ du descripteur matériel.
     fins: [u64; 2],
+    publications: [Option<u64>; 2],
 }
 impl Nic {
     pub fn nouveau(intel: bool) -> Self {
@@ -189,6 +214,7 @@ impl Nic {
             rx: 0,
             acquits: 0,
             fins: [0; 2],
+            publications: [Some(0); 2],
         }
     }
     pub fn ecrire(&mut self, off: u16, bits: u8, val: u32) {
@@ -218,6 +244,9 @@ impl Nic {
                 self.cause &= !val;
                 self.acquits += 1;
             }
+        }
+        if let Some(i) = self.producteurs().iter().position(|&o| o == off) {
+            self.publications[i] = self.publications[i].and_then(|n| n.checked_add(1));
         }
         self.regs.insert(off, val);
     }
@@ -340,12 +369,28 @@ impl Bus {
     }
 }
 impl Nic {
-    pub fn observer(&self) -> Option<([u64; 2], [u8; 2], [u8; 2])> {
-        let [t, r] = if self.intel {
+    fn producteurs(&self) -> [u16; 2] {
+        if self.intel {
             [0x3818, 0x2818]
         } else {
             [0x15f2, 0x15e0]
-        };
+        }
+    }
+    // Une sonnette ALX jamais publiée reste distincte d'un indice revenu
+    // à zéro. TGP écrit les deux zéros de configuration avant tout trafic.
+    pub fn files_observees(&self) -> Option<([u64; 2], [u8; 2], [(u64, Option<u32>); 2])> {
+        let [t, r] = self.producteurs();
+        Some((
+            self.fins,
+            [self.tx, self.rx],
+            [
+                (self.publications[0]?, self.regs.get(&t).copied()),
+                (self.publications[1]?, self.regs.get(&r).copied()),
+            ],
+        ))
+    }
+    pub fn observer(&self) -> Option<([u64; 2], [u8; 2], [u8; 2])> {
+        let [t, r] = self.producteurs();
         Some((
             self.fins,
             [self.tx, self.rx],
@@ -360,4 +405,28 @@ impl Nic {
         assert!(!self.intel);
         u16::from(self.tx)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn origine_et_lacunes_des_anneaux() {
+    let mut bus = Bus::nouveau(false);
+    assert_eq!(bus.rang_anneaux(), Some(0));
+    for n in 1..=5u8 {
+        bus.cpu(0x2000, &[n]);
+    }
+    assert_eq!(bus.mutation(1), None);
+    assert_eq!(bus.mutation(2), Some((0x2000, &[2u8][..])));
+    assert_eq!(bus.mutation(6), None);
+    bus.rang = Some(u64::MAX);
+    bus.cpu(0x2000, &[0]);
+    assert_eq!(bus.rang_anneaux(), None);
+    assert_eq!(bus.mutation(5), None);
+    let mut nic = Nic::nouveau(false);
+    assert_eq!(nic.files_observees().unwrap().2[0], (0, None));
+    nic.ecrire(0x15f2, 16, 0);
+    assert_eq!(nic.files_observees().unwrap().2[0], (1, Some(0)));
+    nic.publications[0] = Some(u64::MAX);
+    nic.ecrire(0x15f2, 16, 0);
+    assert!(nic.files_observees().is_none());
 }
