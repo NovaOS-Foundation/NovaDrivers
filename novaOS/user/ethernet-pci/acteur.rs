@@ -454,3 +454,105 @@ extern "C" fn run() -> ! {
 #[cfg(all(bail_ram, net2_ram))]
 #[path = "../../tests/ethernet_pci/net2/mod.rs"]
 mod net2;
+// Le courtier privé du banc vérifie rôle, génération et ordre à chaque
+// fragment. Aucune adresse de périphérique ni capacité déléguée sur le fil.
+#[cfg(net3_ram)]
+pub(crate) mod relais {
+    use super::{portail_ram::PORTAL, runtime::*};
+    #[repr(align(8))]
+    struct Fil([u8; 128]);
+    fn appel(w: &mut [u8; 128]) -> Result<()> {
+        let mut f = Fil(*w);
+        let n = value(call(PORTAL, config(7), f.0.as_mut_ptr() as u64, 128))?;
+        if n != 128 {
+            return Err(REFUSED);
+        }
+        *w = f.0;
+        Ok(())
+    }
+    pub fn plan(lot: &[ethernet_pci::registres::Ecriture; 10]) -> bool {
+        let mut w = [0; 128];
+        w[0] = 5;
+        w[8..16].copy_from_slice(&config(2).to_le_bytes());
+        for (i, e) in lot.iter().enumerate() {
+            let p = 16 + 8 * i;
+            w[p..p + 2].copy_from_slice(&e.offset.to_le_bytes());
+            w[p + 2] = e.bits;
+            w[p + 4..p + 8].copy_from_slice(&e.valeur.to_le_bytes());
+        }
+        let demande = w;
+        appel(&mut w).is_ok() && w == demande
+    }
+    pub fn ancien() -> Result<()> {
+        let mut w = [0; 128];
+        w[0] = 34;
+        w[8..16].copy_from_slice(&(config(2) - 1).to_le_bytes());
+        appel(&mut w)
+    }
+    // n désigne la longueur Ethernet, y compris pour un acquittement
+    // sans charge. Les fragments sont exactement les 80 octets disponibles.
+    fn transferer(
+        op: u8,
+        serie: u64,
+        n: usize,
+        d: [u8; 16],
+        src: &[u8],
+        dst: &mut [u8],
+    ) -> Result<[u8; 16]> {
+        let lecture = matches!(op, 22 | 24 | 26 | 28);
+        let charge = matches!(op, 20 | 21 | 22 | 27 | 28 | 29);
+        if n > 1514
+            || (charge
+                && if lecture {
+                    dst.len() != n
+                } else {
+                    src.len() != n
+                })
+        {
+            return Err(REFUSED);
+        }
+        let mut i = 0;
+        let mut retour = None;
+        loop {
+            let fin = if charge { (i + 80).min(n) } else { 0 };
+            let mut w = [0; 128];
+            w[0] = op;
+            w[8..16].copy_from_slice(&config(2).to_le_bytes());
+            w[16..24].copy_from_slice(&serie.to_le_bytes());
+            w[24..26].copy_from_slice(&(n as u16).to_le_bytes());
+            w[26..28].copy_from_slice(&(i as u16).to_le_bytes());
+            w[32..48].copy_from_slice(&d);
+            if charge && !lecture {
+                w[48..48 + fin - i].copy_from_slice(&src[i..fin])
+            }
+            let demande = w;
+            appel(&mut w)?;
+            if w[..32] != demande[..32]
+                || w[48 + fin - i..] != demande[48 + fin - i..]
+                || (!lecture && w != demande)
+            {
+                return Err(REFUSED);
+            }
+            let r: [u8; 16] = w[32..48].try_into().unwrap();
+            if *retour.get_or_insert(r) != r {
+                return Err(REFUSED);
+            }
+            if charge && lecture {
+                dst[i..fin].copy_from_slice(&w[48..48 + fin - i])
+            }
+            if !charge || fin == n {
+                return Ok(r);
+            }
+            i = fin;
+        }
+    }
+    pub fn donner(op: u8, s: u64, n: usize, d: [u8; 16], f: &[u8]) -> Result<()> {
+        transferer(op, s, n, d, f, &mut []).map(|_| ())
+    }
+    pub fn lire(op: u8, s: u64, n: usize, f: &mut [u8]) -> [u8; 16] {
+        transferer(op, s, n, [0; 16], &[], f).unwrap()
+    }
+    pub fn ordre(op: u8, s: u64) {
+        donner(op, s, 0, [0; 16], &[]).unwrap()
+    }
+}
