@@ -93,6 +93,9 @@ pub(crate) fn liaison(p: Profil, c: &mut impl Canal, id: u32) -> Option<([u16; 2
     // BMSR peut mémoriser une coupure. Seule la deuxième lecture décrit
     // le lien courant. Ne pas réutiliser une ancienne résolution de vitesse.
     let b = [mot(p, c, 1)?, mot(p, c, 1)?];
+    if (b[0] | b[1]) & 0x10 != 0 {
+        return None;
+    }
     let resolu = if b[1] & 0x24 != 0x24 {
         0
     } else {
@@ -103,6 +106,11 @@ pub(crate) fn liaison(p: Profil, c: &mut impl Canal, id: u32) -> Option<([u16; 2
         }
     };
     if identite(p, c)? != id {
+        return None;
+    }
+    // Comme dans negocie, conserver la première indication de perte depuis
+    // la résolution. Un échantillon de fin absent ou incertain interdit TX.
+    if b[1] & 0x24 == 0x24 && mot(p, c, 1)? & 0x34 != 0x24 {
         return None;
     }
     Some((b, resolu))
