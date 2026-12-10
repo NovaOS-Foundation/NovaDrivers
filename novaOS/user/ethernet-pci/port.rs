@@ -106,7 +106,8 @@ impl Port {
         if bail != self.bail {
             return Err(Erreur::Liaison);
         }
-        if self.etat != Etat::Preparation || self.configuration != 0
+        if self.etat != Etat::Preparation
+            || self.configuration != 0
             || !matches!(self.profil, Profil::I219Tgp | Profil::AlxB0)
         {
             return Err(Erreur::Etat);
@@ -620,8 +621,8 @@ impl Cycle {
 /// Fil privé du courtier RAM. Les champs variables de réception restent
 /// contrôlés par les décodeurs de complétion, de prêt, d'IRQ et de délai.
 pub mod remise_ram {
-    use super::{Binding, Cycle, Lien, Profil};
     use super::super::registres;
+    use super::{Binding, Cycle, Lien, Profil};
 
     /// Le transport privilégié renvoie les 128 octets en place. Vérifier
     /// les parties immuables avant d'utiliser une sortie ou un crédit.
@@ -671,6 +672,76 @@ pub mod remise_ram {
     }
 
     impl Cycle {
+        /// Publication d'un prêt RAM. Consommer le cycle sur toute ambiguïté,
+        /// y compris une réponse perdue après publication. Le courtier conserve
+        /// ses comptes de prêts et sa décision de quarantaine.
+        pub fn offrir_ram<E>(
+            mut self,
+            b: Binding,
+            transport: impl FnOnce([u8; 128]) -> Result<([u8; 128], u64), E>,
+        ) -> Result<Option<Self>, E> {
+            if b.epoch != b.incarnation || b.epoch == 0 || self.pret(b).is_err() {
+                return Ok(None);
+            }
+            let Ok(d) = self.preter_rx(b) else {
+                return Ok(None);
+            };
+            let mut w = [0; 128];
+            w[0] = 9;
+            w[8..16].copy_from_slice(&b.incarnation.to_le_bytes());
+            w[16..24].copy_from_slice(&d.serie.to_le_bytes());
+            w[24..40].copy_from_slice(&d.octets);
+            let e = registres::producteur(self.port.profil, false, d.index);
+            w[40..42].copy_from_slice(&e.offset.to_le_bytes());
+            w[42] = e.bits;
+            w[44..48].copy_from_slice(&e.valeur.to_le_bytes());
+            let (r, n) = transport(w)?;
+            Ok(retour(&w, &r, n).then_some(self))
+        }
+
+        /// Profil isolé existant. L'accord PHY/MAC et les deux premiers
+        /// prêts acquittés précèdent l'ordre de marche. Le premier RDT Intel
+        /// à zéro ne suffit pas. Aucun nouvel essai après un retour incertain.
+        pub fn amorcer_ram<E>(
+            mut self,
+            b: Binding,
+            identite: u32,
+            canal: &mut impl super::super::phy::Canal,
+            mut transport: impl FnMut([u8; 128]) -> Result<([u8; 128], u64), E>,
+        ) -> Result<Option<Self>, E> {
+            if b.epoch == 0
+                || b.epoch != b.incarnation
+                || self.numero != 0
+                || self.port.prod_rx != 0
+                || self.port.prod_tx != 0
+                || self.pret(b).is_err()
+            {
+                return Ok(None);
+            }
+            let Ok(lien) = self.sonder_negocie(b, identite, canal) else {
+                return Ok(None);
+            };
+            if lien
+                != (Lien::Actif {
+                    mbits: 1000,
+                    duplex: true,
+                })
+            {
+                return Ok(None);
+            }
+            let Some(w) = commande(self.port.profil, b.incarnation, Some(lien)) else {
+                return Ok(None);
+            };
+            for _ in 0..2 {
+                let Some(c) = self.offrir_ram(b, &mut transport)? else {
+                    return Ok(None);
+                };
+                self = c;
+            }
+            let (r, n) = transport(w)?;
+            Ok(retour(&w, &r, n).then_some(self))
+        }
+
         /// Consommer le cycle même si le retour manque. Dans ce profil RAM
         /// époque et incarnation portent la même génération. Seul un arrêt
         /// corrélé permet de proposer les soldes au courtier. Celui-ci garde

@@ -78,17 +78,27 @@ mod natif;
 #[unsafe(no_mangle)]
 extern "C" fn run() -> ! {
     #[cfg(courtier_natif_q35)]
-    if config(0)==u64::from_le_bytes(*b"NVTD8257") {exit(natif::executer().err().unwrap_or(OK));}
+    if config(0) == u64::from_le_bytes(*b"NVTD8257") {
+        exit(natif::executer().err().unwrap_or(OK));
+    }
     #[cfg(identification_passive)]
     if config(0) == 0x4e56413850434931 {
         let ident = config(1);
         let classe = config(2);
-        let resultat = selection::choisir((classe >> 8) as u32, ident as u16,
-                                          (ident >> 16) as u16, classe as u8);
+        let resultat = selection::choisir(
+            (classe >> 8) as u32,
+            ident as u16,
+            (ident >> 16) as u16,
+            classe as u8,
+        );
         let sans_cap = call(IPC_BOOTSTRAP, 0, 0, 0).status == DENIED;
-        exit(if sans_cap && matches!(resultat, Selection::Modele(p) if p.famille() == FAMILLE) {
-            0
-        } else { REFUSED });
+        exit(
+            if sans_cap && matches!(resultat, Selection::Modele(p) if p.famille() == FAMILLE) {
+                0
+            } else {
+                REFUSED
+            },
+        );
     }
     if config(0) != SERVICE {
         exit(DENIED);
@@ -126,7 +136,7 @@ mod isole {
         port::{Acquit, Completion, Cycle, Port, remise_ram},
         registres,
         selection::{self, Profil, Selection},
-        silicium::{self, Lien, Rx},
+        silicium::{self, Rx},
     };
     use ethernet_v1::Binding;
 
@@ -162,8 +172,10 @@ mod isole {
         w[2] = e.bits;
         w[4..8].copy_from_slice(&e.valeur.to_le_bytes());
     }
-    fn moteurs(p: Profil, g: u64, cle: u64, lien: Option<Lien>) -> Result<()> {
-        Fil(remise_ram::commande(p, g, lien).ok_or(REFUSED)?).appel(cle)
+    fn transmettre(cle: u64, ordre: [u8; 128]) -> Result<([u8; 128], u64)> {
+        let mut fil = Fil(ordre);
+        let taille = fil.transmettre(cle)?;
+        Ok((fil.0, taille))
     }
     struct Dialogue {
         g: u64,
@@ -219,17 +231,6 @@ mod isole {
             }
         }
         Ok(())
-    }
-
-    // Deux prêts publiés avant activation. La queue Intel commence à
-    // zéro. Ne pas dépendre de l'effet d'une première écriture RDT=0.
-    fn offrir(c: &mut Cycle, b: Binding, p: Profil, g: u64, cle: u64) -> Result<()> {
-        let d = moteur(c.preter_rx(b))?;
-        let mut r = Fil::neuf(9, g);
-        r.0[16..24].copy_from_slice(&d.serie.to_le_bytes());
-        r.0[24..40].copy_from_slice(&d.octets);
-        proposition(&mut r.0[40..], registres::producteur(p, false, d.index));
-        r.appel(cle)
     }
 
     pub(super) fn executer() -> Result<()> {
@@ -306,18 +307,12 @@ mod isole {
         // Conserver le motif IPC en cas de refus du courtier.
         retour?;
         moteur(soumission)?;
-        let mut cycle = moteur(Cycle::prendre(port, b))?;
         // Identité réservée à cette fixture, jamais utilisée pour sélectionner du matériel.
-        let lien = moteur(cycle.sonder_negocie(b, 0x12345670, &mut Dialogue { g, cle, intel }))?;
-        exiger(
-            lien == Lien::Actif {
-                mbits: 1000,
-                duplex: true,
-            },
-        )?;
-        offrir(&mut cycle, b, p, g, cle)?;
-        offrir(&mut cycle, b, p, g, cle)?;
-        moteurs(p, g, cle, Some(lien))?;
+        let mut cycle = moteur(Cycle::prendre(port, b))?
+            .amorcer_ram(b, 0x12345670, &mut Dialogue { g, cle, intel }, |w| {
+                transmettre(cle, w)
+            })?
+            .ok_or(REFUSED)?;
         let total = if cas == 0 { 257u64 } else { 1 };
         let mut derniere = [0u8; 60];
         for serie in 1..=total {
@@ -327,7 +322,9 @@ mod isole {
                 exiger(Fil::neuf(2, g).appel(config(7)) == Err(DENIED))?;
             }
             if serie > 1 {
-                offrir(&mut cycle, b, p, g, cle)?;
+                cycle = cycle
+                    .offrir_ram(b, |w| transmettre(cle, w))?
+                    .ok_or(REFUSED)?;
             }
             let mut w = Fil::neuf(1, g);
             let tx = moteur(cycle.emettre(b, 0, &t, &mut w.0[48..108]))?;
@@ -368,7 +365,7 @@ mod isole {
                 // Contre-épreuve locale, sans prétendre avoir livré une MSI.
                 exiger(cycle.reception_alx(b, 13, Some((1, 0x18000))).is_err())?;
                 exiger(cycle.sceller(b).is_none())?;
-                moteurs(p, g, cle, None)?;
+                Fil(remise_ram::commande(p, g, None).ok_or(REFUSED)?).appel(cle)?;
                 exiger(Fil::neuf(3, g).appel(cle) == Err(REFUSED))?;
                 return exiger(Fil::neuf(2, g).appel(cle) == Err(REVOKED));
             }
@@ -426,11 +423,7 @@ mod isole {
             }
         }
         let soldes = cycle
-            .arreter_et_sceller_ram(b, |ordre| {
-                let mut fil = Fil(ordre);
-                let taille = fil.transmettre(cle)?;
-                Ok::<_, u64>((fil.0, taille))
-            })?
+            .arreter_et_sceller_ram(b, |ordre| transmettre(cle, ordre))?
             .ok_or(REFUSED)?;
         let mut fin = Fil::neuf(3, g);
         fin.0[16..24].copy_from_slice(&soldes[0].to_le_bytes());
