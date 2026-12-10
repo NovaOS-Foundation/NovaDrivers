@@ -3,6 +3,9 @@
 //! Le périphérique consomme la représentation en octets produite par le pilote.
 use std::collections::BTreeMap;
 
+/// Pages du modèle sans traduction. Aucun clonage de titre ni de tampon.
+pub struct Reserve(BTreeMap<u64, Box<[u8; 4096]>>);
+
 pub struct Bus {
     // IOVA -> droits et adresse physique. Les octets sont indexés
     // séparément par la PA entière, y compris au-delà de 4 Gio.
@@ -58,6 +61,47 @@ impl Bus {
         }
         Some(b)
     }
+    /// Uniquement après retour du titre par le courtier. Conserver les
+    /// allocations réelles du modèle, retirer les anciennes correspondances.
+    pub fn reprendre_pages(&mut self, achevement: bool, invalidation: bool) -> Option<Reserve> {
+        if self.terminal
+            || self.bme
+            || self.en_vol != 0
+            || self.quarantaine != 0
+            || self.pages.is_empty()
+        {
+            return None;
+        }
+        let ram = std::mem::take(&mut self.ram);
+        if !self.retirer(achevement, invalidation) {
+            self.ram = ram;
+            return None;
+        }
+        self.terminal = true;
+        Some(Reserve(ram))
+    }
+
+    pub fn avec_pages(intel: bool, haut: u64, mut r: Reserve) -> Result<Self, Reserve> {
+        let Some(mut bus) = Self::placer(intel, Some(haut)) else {
+            return Err(r);
+        };
+        if !bus.ram.keys().eq(r.0.keys()) {
+            return Err(r);
+        }
+        for page in r.0.values_mut() {
+            page.fill(0);
+        }
+        bus.ram = r.0;
+        Ok(bus)
+    }
+
+    pub fn allocations(&self) -> Vec<(u64, usize)> {
+        self.ram
+            .iter()
+            .map(|(&pa, p)| (pa, p.as_ptr() as usize))
+            .collect()
+    }
+
     pub fn cpu(&mut self, addr: u64, data: &[u8]) {
         let pa = self.pages[&(addr & !4095)].1;
         let page = self.ram.get_mut(&pa).unwrap();
@@ -131,6 +175,9 @@ pub struct Nic {
     tx: u8,
     rx: u8,
     pub acquits: usize,
+    // Observateur du modèle, indépendant des curseurs et déclarations du pilote.
+    // Les tours complets ne sont pas un champ du descripteur matériel.
+    fins: [u64; 2],
 }
 impl Nic {
     pub fn nouveau(intel: bool) -> Self {
@@ -141,6 +188,7 @@ impl Nic {
             tx: 0,
             rx: 0,
             acquits: 0,
+            fins: [0; 2],
         }
     }
     pub fn ecrire(&mut self, off: u16, bits: u8, val: u32) {
@@ -230,6 +278,7 @@ impl Nic {
         } else {
             self.cause |= 0x8000;
         }
+        self.fins[0] = self.fins[0].checked_add(1).expect("rang TX du modèle");
         self.tx = self.tx.wrapping_add(1);
         b.copie(addr, len as usize)
     }
@@ -264,6 +313,7 @@ impl Nic {
         };
         assert!(b.dma(dest, 16, 2));
         b.cpu(dest, &d);
+        self.fins[1] = self.fins[1].checked_add(1).expect("rang RX du modèle");
         self.rx = next;
         d
     }
@@ -290,6 +340,22 @@ impl Bus {
     }
 }
 impl Nic {
+    pub fn observer(&self) -> Option<([u64; 2], [u8; 2], [u8; 2])> {
+        let [t, r] = if self.intel {
+            [0x3818, 0x2818]
+        } else {
+            [0x15f2, 0x15e0]
+        };
+        Some((
+            self.fins,
+            [self.tx, self.rx],
+            [
+                u8::try_from(*self.regs.get(&t)?).ok()?,
+                u8::try_from(*self.regs.get(&r)?).ok()?,
+            ],
+        ))
+    }
+
     pub fn consommateur_alx(&self) -> u16 {
         assert!(!self.intel);
         u16::from(self.tx)
