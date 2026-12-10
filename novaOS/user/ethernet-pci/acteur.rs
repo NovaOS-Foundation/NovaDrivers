@@ -492,6 +492,7 @@ pub(crate) mod relais {
     // n désigne la longueur Ethernet, y compris pour un acquittement
     // sans charge. Les fragments sont exactement les 80 octets disponibles.
     fn transferer(
+        generation: u64,
         op: u8,
         serie: u64,
         n: usize,
@@ -517,7 +518,7 @@ pub(crate) mod relais {
             let fin = if charge { (i + 80).min(n) } else { 0 };
             let mut w = [0; 128];
             w[0] = op;
-            w[8..16].copy_from_slice(&config(2).to_le_bytes());
+            w[8..16].copy_from_slice(&generation.to_le_bytes());
             w[16..24].copy_from_slice(&serie.to_le_bytes());
             w[24..26].copy_from_slice(&(n as u16).to_le_bytes());
             w[26..28].copy_from_slice(&(i as u16).to_le_bytes());
@@ -547,10 +548,17 @@ pub(crate) mod relais {
         }
     }
     pub fn donner(op: u8, s: u64, n: usize, d: [u8; 16], f: &[u8]) -> Result<()> {
-        transferer(op, s, n, d, f, &mut []).map(|_| ())
+        transferer(config(2), op, s, n, d, f, &mut []).map(|_| ())
     }
     pub fn lire(op: u8, s: u64, n: usize, f: &mut [u8]) -> [u8; 16] {
-        transferer(op, s, n, [0; 16], &[], f).unwrap()
+        transferer(config(2), op, s, n, [0; 16], &[], f).unwrap()
+    }
+    // Contre-épreuve privée du pair. Seule la génération du message change.
+    // La capacité reste celle du processus appelant et n'est jamais transférée.
+    #[cfg(net4_ram)]
+    pub fn tardif(g: u64, op: u8, s: u64, n: usize, d: [u8; 16], f: &[u8]) -> Result<()> {
+        assert!(g < config(2) && matches!(op, 23 | 27));
+        transferer(g, op, s, n, d, f, &mut []).map(|_| ())
     }
     pub fn ordre(op: u8, s: u64) {
         donner(op, s, 0, [0; 16], &[]).unwrap()
