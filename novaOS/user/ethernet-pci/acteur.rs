@@ -481,7 +481,23 @@ pub(crate) mod relais {
             w[p + 4..p + 8].copy_from_slice(&e.valeur.to_le_bytes());
         }
         let demande = w;
-        appel(&mut w).is_ok() && w == demande
+        if config(0) == 32 {
+            let g = config(2);
+            let mut ancienne = demande;
+            ancienne[8..16].copy_from_slice(&(g - if g == 34 { 1 } else { 2 }).to_le_bytes());
+            assert_eq!(appel(&mut ancienne), Err(REFUSED));
+            // Mutation du seul dernier mot sur le fil privé du banc NET4.
+            #[cfg(net4_ram)]
+            if config(8) == 2 && matches!(g, 22 | 23) {
+                w[92] ^= 1;
+            }
+        }
+        let resultat = appel(&mut w);
+        #[cfg(net4_ram)]
+        if config(8) == 2 {
+            assert_eq!(resultat, Err(REFUSED));
+        }
+        resultat.is_ok() && w == demande
     }
     pub fn ancien() -> Result<()> {
         let mut w = [0; 128];
