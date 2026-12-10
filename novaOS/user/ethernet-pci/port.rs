@@ -655,9 +655,27 @@ pub mod remise_ram {
         trame: &[u8; 60],
         w: &[u8; 128],
     ) -> bool {
-        if generation == 0 || serie == 0 || w[..8] != [2, 0, 0, 0, 0, 0, 0, 0]
-            || w[8..16] != generation.to_le_bytes() || w[48..108] != trame[..]
-            || w[112..120] != serie.to_le_bytes() || w[120..] != [0; 8]
+        // Le pair privé inverse les deux stations, conserve la génération
+        // et transforme la fin du défi, numéro de série compris.
+        if trame[..14] != [2, 0, 0, 0, 0, 2, 2, 0, 0, 0, 0, 1, 0x88, 0xb5]
+            || trame[14..22] != generation.to_le_bytes()
+            || trame[22..30] != serie.to_le_bytes()
+        {
+            return false;
+        }
+        let mut attendu = *trame;
+        attendu[..6].copy_from_slice(&trame[6..12]);
+        attendu[6..12].copy_from_slice(&trame[..6]);
+        for x in &mut attendu[22..] {
+            *x ^= 0xa5;
+        }
+        if generation == 0
+            || serie == 0
+            || w[..8] != [2, 0, 0, 0, 0, 0, 0, 0]
+            || w[8..16] != generation.to_le_bytes()
+            || w[48..108] != attendu[..]
+            || w[112..120] != serie.to_le_bytes()
+            || w[120..] != [0; 8]
         {
             return false;
         }
