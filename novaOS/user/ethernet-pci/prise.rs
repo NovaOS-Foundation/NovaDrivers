@@ -14,6 +14,11 @@ pub struct Solde {
 }
 
 pub trait Garde: Source {
+    /// Lecture alignée de Command/Status sur la fonction déjà attribuée.
+    /// Aucune écriture des bits W1C. Sans observation, retenir le lot.
+    fn commande_statut(&self, _b: Bail) -> Option<u32> {
+        None
+    }
     /// Identité et classe/révision relues sur la fonction attribuée, hors IPC.
     fn pci(&self, b: Bail) -> Option<(u32, u32)>;
     /// Garde du gestionnaire (plateforme, fonction, PHY, chemin INTx neutralisé,
@@ -190,6 +195,8 @@ pub struct FinMasquee {
     pci: (u32, u32),
     commande: u16,
     valeur: u32,
+    commande_statut: u32,
+    gestion: Option<(u32, u32)>,
     mac: [u32; 10],
     anneaux: Option<u16>,
 }
@@ -227,6 +234,29 @@ pub fn confirmer_fin_masquee(
         if debut(s, b)? != sequence || !s.exclusive(b) || s.apres_revocation(b)? != attendu {
             return None;
         }
+        // PCI Status.Interrupt reste un motif de refus sous masque INTx.
+        // Un bit nul ne prouve ni une livraison MSI ni la purge de la route.
+        // Conserver aussi les mots FWSM/MANC entre les deux côtés du sceau.
+        // Deux états de gestion admissibles isolément peuvent être différents.
+        let origine = || {
+            let cs = s.commande_statut(b)?;
+            if cs & (1 << 19) != 0 || cs as u16 != s.commande()? {
+                return None;
+            }
+            let gestion = match b.profil {
+                Variante::Alx => None,
+                Variante::Tgp => {
+                    let f = super::mot(s, 0x5b54)?;
+                    let m = super::mot(s, 0x5820)?;
+                    if super::lecture_bornee::gestion_suspecte(f, m) {
+                        return None;
+                    }
+                    Some((f, m))
+                }
+            };
+            Some((cs, gestion))
+        };
+        let (commande_statut, gestion) = origine()?;
         let (seq, valeur, pci) = lire(s, b, true)?;
         let commande = s.commande()?;
         if seq != sequence || commande & 0x407 != 0x402 || s.identite_phy()? != b.phy {
@@ -241,6 +271,8 @@ pub fn confirmer_fin_masquee(
         };
         let mac = super::mac_au_repos(s, b)?;
         if lire(s, b, true)? != (seq, valeur, pci)
+            || origine()? != (commande_statut, gestion)
+            || commande_statut as u16 != commande
             || s.commande()? != commande
             || s.identite_phy()? != b.phy
             || !s.exclusive(b)
@@ -250,6 +282,8 @@ pub fn confirmer_fin_masquee(
             return None;
         }
         Some(FinMasquee {
+            commande_statut,
+            gestion,
             bail: b,
             sequence,
             solde: attendu,
