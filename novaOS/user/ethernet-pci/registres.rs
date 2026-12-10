@@ -188,3 +188,229 @@ pub fn arret(p: Profil, etape: usize) -> Option<ChampsMac> {
         bits,
     })
 }
+
+/// Préparation privée hors ligne. Les adresses restent relatives au BAR.
+/// Aucun résultat de ce module ne permet de mapper, lire ou écrire une page.
+pub mod implantation {
+    use super::{
+        Carte, Ecriture, Profil, arret, bases, moteurs, producteur, registre_irq, registres_station,
+    };
+    use crate::{phy, silicium::Lien};
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub enum Decodeur {
+        // Le producteur doit avoir identifié le compagnon et sa définition LGMR.
+        Tgp {
+            lgmr: u32,
+        },
+        // En-tête et descripteurs de la capacité de cette fonction.
+        Alx {
+            pont_3c: u32,
+            entete: u32,
+            table: u32,
+            pba: u32,
+        },
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub struct Implantation {
+        pub id: u32,
+        pub classe_revision: u32,
+        pub compagnon: (u32, u32), // identifiant et classe/révision LPC ou pont
+        pub base: u64,
+        pub taille: u64,
+        pub decodeur: Decodeur,
+    }
+
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub enum Refus {
+        Instable,
+        Identite,
+        Bar,
+        Reserve,
+        ConflitLgmr,
+        Pont,
+        Capacite,
+        Bir,
+        HorsBar,
+        Chevauchement,
+        PageInterruptions,
+        Registre,
+        Anneaux,
+        Liaison,
+    }
+
+    // Intervalles relatifs semi-ouverts. Les deux seules variantes examinées
+    // ont un BAR de 32 ou 64 pages. Un autre profil exige sa propre revue.
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
+    pub struct Empreinte {
+        pub pages: u64,
+        pub exclusions_msix: Option<[(u64, u64); 2]>,
+    }
+
+    fn croise((a, b): (u64, u64), (c, d): (u64, u64)) -> bool {
+        a < d && c < b
+    }
+
+    impl Implantation {
+        fn exclusions(self, profil: Profil) -> Result<Option<[(u64, u64); 2]>, Refus> {
+            use Refus::*;
+            if self.base == 0 || !self.taille.is_power_of_two() || self.base % self.taille != 0 {
+                return Err(Bar);
+            }
+            let fin = self.base.checked_add(self.taille).ok_or(Bar)?;
+            match (profil, self.id, self.classe_revision, self.decodeur) {
+                (Profil::I219Tgp, 0x15fc8086, 0x02000020, Decodeur::Tgp { lgmr }) => {
+                    if self.compagnon != (0xa0828086, 0x06010020) {
+                        return Err(Identite);
+                    }
+                    if self.taille != 0x20000 || fin > 1u64 << 32 {
+                        return Err(Bar);
+                    }
+                    if lgmr & 0xfffe != 0 {
+                        return Err(Reserve);
+                    }
+                    let debut = u64::from(lgmr & !0xffff);
+                    if lgmr & 1 != 0 && croise((self.base, fin), (debut, debut + 65536)) {
+                        return Err(ConflitLgmr);
+                    }
+                    Ok(None)
+                }
+                (
+                    Profil::AlxB0,
+                    0xe0a11969,
+                    0x02000010,
+                    Decodeur::Alx {
+                        pont_3c,
+                        entete,
+                        table,
+                        pba,
+                    },
+                ) => {
+                    if self.compagnon != (0xa1138086, 0x060400f1) {
+                        return Err(Identite);
+                    }
+                    if self.taille != 0x40000 {
+                        return Err(Bar);
+                    }
+                    // A113/f1 étudié uniquement. Tout autre contrôle de pont
+                    // exige une nouvelle lecture de portée, même sans reset.
+                    if pont_3c >> 16 != 0x0010 {
+                        return Err(Pont);
+                    }
+                    if entete != 0x000f0011 {
+                        return Err(Capacite);
+                    }
+                    if (table | pba) & 7 != 0 {
+                        return Err(Bir);
+                    }
+                    let n = 1 + u64::from((entete >> 16) & 0x7ff);
+                    let (t, p) = (u64::from(table), u64::from(pba));
+                    let zones = [(t, t + 16 * n), (p, p + 8 * n.div_ceil(64))];
+                    if zones.iter().any(|&(_, z)| z > self.taille) {
+                        return Err(HorsBar);
+                    }
+                    if croise(zones[0], zones[1]) {
+                        return Err(Chevauchement);
+                    }
+                    Ok(Some(zones))
+                }
+                _ => Err(Identite),
+            }
+        }
+    }
+
+    /// Comparer le lot entier du port aux propositions recalculées depuis
+    /// la carte du courtier, avant de rendre un seul résultat. Recenser aussi
+    /// les pages des portes, du MAC, de la station, du MDIO et du retrait.
+    /// Les deux bornes doivent venir du même contexte vérifié. Leur égalité
+    /// ne prouve ni continuité, ni propriété, ni couverture de tous les alias.
+    pub fn verifier(
+        profil: Profil,
+        bornes: [Implantation; 2],
+        carte: &Carte,
+        lot: &[Ecriture],
+    ) -> Result<Empreinte, Refus> {
+        use Refus::*;
+        let [a, z] = bornes;
+        if a != z {
+            return Err(Instable);
+        }
+        let exclusions_msix = a.exclusions(profil)?;
+        let mut pages = 0u64;
+        let mut ajouter = |offset: u16, bits: u8| -> Result<(), Refus> {
+            let o = u64::from(offset);
+            if !matches!(bits, 16 | 32)
+                || o % u64::from(bits / 8) != 0
+                || o + u64::from(bits / 8) > a.taille
+            {
+                return Err(Registre);
+            }
+            let page = o / 4096;
+            if let Some(zones) = exclusions_msix {
+                if zones
+                    .iter()
+                    .any(|&x| croise(x, (page * 4096, (page + 1) * 4096)))
+                {
+                    return Err(PageInterruptions);
+                }
+            }
+            pages |= 1u64.checked_shl(page as u32).ok_or(Registre)?;
+            Ok(())
+        };
+        // Le fil actuel transporte exactement dix propositions ordonnées.
+        if lot.len() != 10 {
+            return Err(Anneaux);
+        }
+        for (i, &e) in lot.iter().enumerate() {
+            if bases(profil, carte, i).map_err(|_| Anneaux)? != Some(e) {
+                return Err(Anneaux);
+            }
+            ajouter(e.offset, e.bits)?;
+        }
+        if bases(profil, carte, lot.len())
+            .map_err(|_| Anneaux)?
+            .is_some()
+        {
+            return Err(Anneaux);
+        }
+        for tx in [false, true] {
+            let e = producteur(profil, tx, 0);
+            ajouter(e.offset, e.bits)?;
+        }
+        for o in registres_station(profil) {
+            ajouter(o, 32)?;
+        }
+        ajouter(registre_irq(profil), 32)?;
+        ajouter(phy::lire_annonce(profil).bar, 32)?;
+        match profil {
+            Profil::AlxB0 => ajouter(0x15f6, 16)?, // consommateur TX file 0
+            Profil::I219Tgp => ajouter(8, 32)?,    // état MAC
+            Profil::I82574L => return Err(Identite),
+        }
+        // Avant la négociation, couvrir les variantes du générateur sans présumer le lien.
+        for (mbits, duplex) in [
+            (10, false),
+            (10, true),
+            (100, false),
+            (100, true),
+            (1000, true),
+        ] {
+            let lien = Lien::Actif { mbits, duplex };
+            let mut i = 0;
+            while let Some(e) = moteurs(profil, lien, i).map_err(|_| Refus::Liaison)? {
+                ajouter(e.offset, 32)?;
+                i += 1;
+            }
+        }
+        let mut i = 0;
+        while let Some(e) = arret(profil, i) {
+            ajouter(e.offset, 32)?;
+            i += 1;
+        }
+        Ok(Empreinte {
+            pages,
+            exclusions_msix,
+        })
+    }
+}

@@ -306,15 +306,18 @@ mod isole {
             [2, 0, 0, 0, 0, 2],
             0x88b5,
         ))?;
-        let mut plan = Fil::neuf(5, g);
-        for i in 0..10 {
-            proposition(
-                &mut plan.0[16 + i * 8..],
-                moteur(port.configuration_anneaux(b, i))?.ok_or(REFUSED)?,
-            );
-        }
-        exiger(moteur(port.configuration_anneaux(b, 10))?.is_none())?;
-        plan.appel(cle)?;
+        let mut retour = Err(REFUSED);
+        let soumission = port.soumettre_anneaux(b, |lot| {
+            let mut plan = Fil::neuf(5, g);
+            for (i, &e) in lot.iter().enumerate() {
+                proposition(&mut plan.0[16 + i * 8..], e);
+            }
+            retour = plan.appel(cle);
+            retour.is_ok()
+        });
+        // Conserver le motif IPC en cas de refus du courtier.
+        retour?;
+        moteur(soumission)?;
         let mut cycle = moteur(Cycle::prendre(port, b))?;
         // Identité réservée à cette fixture, jamais utilisée pour sélectionner du matériel.
         let lien = moteur(cycle.sonder_negocie(b, 0x12345670, &mut Dialogue { g, cle, intel }))?;

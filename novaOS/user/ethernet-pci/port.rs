@@ -95,6 +95,41 @@ impl Port {
         })
     }
 
+    /// Lot privé des deux profils isolés. Le courtier vérifie ses propres
+    /// propositions. Son retour IPC complet conditionne seulement l'état
+    /// local du port. Il ne prouve ni drainage ni exécution sur silicium.
+    pub fn soumettre_anneaux(
+        &mut self,
+        bail: Binding,
+        transmettre: impl FnOnce(&[super::registres::Ecriture; 10]) -> bool,
+    ) -> Result<(), Erreur> {
+        if bail != self.bail {
+            return Err(Erreur::Liaison);
+        }
+        if self.etat != Etat::Preparation || self.configuration != 0
+            || !matches!(self.profil, Profil::I219Tgp | Profil::AlxB0)
+        {
+            return Err(Erreur::Etat);
+        }
+        let etape = |i| super::registres::bases(self.profil, &self.carte, i);
+        let mut lot = [etape(0)?.ok_or(Erreur::Etat)?; 10];
+        for (i, e) in lot.iter_mut().enumerate().skip(1) {
+            *e = etape(i)?.ok_or(Erreur::Etat)?;
+        }
+        if etape(lot.len())?.is_some() {
+            return Err(Erreur::Etat);
+        }
+        // Une réponse absente peut suivre une consommation partielle.
+        // Ne pas rouvrir le parcours par étapes après une telle incertitude.
+        self.etat = Etat::Quarantaine;
+        if !transmettre(&lot) {
+            return Err(Erreur::Quarantaine);
+        }
+        self.configuration = lot.len();
+        self.etat = Etat::Actif;
+        Ok(())
+    }
+
     pub fn configuration_anneaux(
         &mut self,
         bail: Binding,
