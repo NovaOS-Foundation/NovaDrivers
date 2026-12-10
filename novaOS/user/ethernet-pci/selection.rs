@@ -51,3 +51,22 @@ pub fn choisir(classe: u32, fabricant: u16, produit: u16, revision: u8) -> Selec
         _ => Selection::Inconnue,
     }
 }
+
+/// Identité passive avant tout bail. Les mots viennent de deux relevés du
+/// même emplacement (ID, classe/révision, type d'en-tête, sous-système).
+/// Le sous-système distingue les variantes de carte sans créer de nouveau
+/// profil. Une référence bibliographique seule ne sélectionne aucun pilote.
+pub fn relever_cuivre(a: [u32; 4], b: [u32; 4]) -> Option<(Profil, Option<(u16, u16)>)> {
+    if a != b || (a[2] >> 16) & 0x7f != 0 {
+        return None;
+    }
+    let p = match choisir(a[1] >> 8, a[0] as u16, (a[0] >> 16) as u16, a[1] as u8) {
+        Selection::Modele(p @ (Profil::I219Tgp | Profil::AlxB0)) => p,
+        _ => return None,
+    };
+    let fabricant = a[3] as u16;
+    let produit = (a[3] >> 16) as u16;
+    let carte = (!matches!(fabricant, 0 | 0xffff) && produit != 0xffff)
+        .then_some((fabricant, produit));
+    Some((p, carte))
+}
