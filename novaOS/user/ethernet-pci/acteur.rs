@@ -123,7 +123,7 @@ mod isole {
     use ethernet_pci::{
         domaine::{Carte, Region, Sens::*},
         phy,
-        port::{Acquit, Completion, Cycle, Port},
+        port::{Acquit, Completion, Cycle, Port, remise_ram},
         registres,
         selection::{self, Profil, Selection},
         silicium::{self, Lien, Rx},
@@ -139,12 +139,13 @@ mod isole {
             w.0[8..16].copy_from_slice(&g.to_le_bytes());
             w
         }
+        fn transmettre(&mut self, cle: u64) -> Result<u64> {
+            value(call(PORTAL, cle, self.0.as_mut_ptr() as u64, 128))
+        }
         fn appel(&mut self, cle: u64) -> Result<()> {
-            let v = value(call(PORTAL, cle, self.0.as_mut_ptr() as u64, 128))?;
-            if v != 128 {
-                return Err(REFUSED);
-            }
-            Ok(())
+            let demande = self.0;
+            let taille = self.transmettre(cle)?;
+            exiger(remise_ram::retour(&demande, &self.0, taille))
         }
     }
     fn exiger(v: bool) -> Result<()> {
@@ -162,20 +163,7 @@ mod isole {
         w[4..8].copy_from_slice(&e.valeur.to_le_bytes());
     }
     fn moteurs(p: Profil, g: u64, cle: u64, lien: Option<Lien>) -> Result<()> {
-        let mut w = Fil::neuf(if lien.is_some() { 7 } else { 8 }, g);
-        for i in 0..=4 {
-            let champ = match lien {
-                Some(l) => moteur(registres::moteurs(p, l, i))?,
-                None => registres::arret(p, i),
-            };
-            let Some(c) = champ else { return w.appel(cle) };
-            exiger(i < 4)?;
-            let a = 16 + 12 * i;
-            w.0[a..a + 2].copy_from_slice(&c.offset.to_le_bytes());
-            w.0[a + 4..a + 8].copy_from_slice(&c.masque.to_le_bytes());
-            w.0[a + 8..a + 12].copy_from_slice(&c.bits.to_le_bytes());
-        }
-        Err(REFUSED)
+        Fil(remise_ram::commande(p, g, lien).ok_or(REFUSED)?).appel(cle)
     }
     struct Dialogue {
         g: u64,
@@ -437,8 +425,13 @@ mod isole {
                 send_for(config(5), g, &derniere, 2500)?;
             }
         }
-        moteurs(p, g, cle, None)?;
-        let soldes = cycle.sceller(b).ok_or(REFUSED)?;
+        let soldes = cycle
+            .arreter_et_sceller_ram(b, |ordre| {
+                let mut fil = Fil(ordre);
+                let taille = fil.transmettre(cle)?;
+                Ok::<_, u64>((fil.0, taille))
+            })?
+            .ok_or(REFUSED)?;
         let mut fin = Fil::neuf(3, g);
         fin.0[16..24].copy_from_slice(&soldes[0].to_le_bytes());
         fin.0[24..32].copy_from_slice(&soldes[1].to_le_bytes());

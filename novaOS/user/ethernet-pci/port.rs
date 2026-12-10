@@ -616,3 +616,82 @@ impl Cycle {
         self.port.sceller_rx(b)
     }
 }
+
+/// Fil privé du courtier RAM. Les champs variables de réception restent
+/// contrôlés par les décodeurs de complétion, de prêt, d'IRQ et de délai.
+pub mod remise_ram {
+    use super::{Binding, Cycle, Lien, Profil};
+    use super::super::registres;
+
+    /// Le transport privilégié renvoie les 128 octets en place. Vérifier
+    /// les parties immuables avant d'utiliser une sortie ou un crédit.
+    pub fn retour(demande: &[u8; 128], reponse: &[u8; 128], taille: u64) -> bool {
+        if taille != 128
+            || demande[1..8] != [0; 7]
+            || demande[8..16] == [0; 8]
+            || demande[..16] != reponse[..16]
+        {
+            return false;
+        }
+        match demande[0] {
+            1 => reponse[16..].iter().all(|&x| x == 0),
+            2 => true, // Charge utile vérifiée selon la forme attendue par le cycle.
+            4 => demande[16..24] == reponse[16..24] && reponse[32..].iter().all(|&x| x == 0),
+            6 => demande[16..24] == reponse[16..24] && reponse[28..].iter().all(|&x| x == 0),
+            3 | 5 | 7..=9 => demande == reponse,
+            _ => false,
+        }
+    }
+
+    /// Quatre champs au plus dans le contrat privé actuel (ALX en utilise quatre).
+    pub fn commande(p: Profil, g: u64, lien: Option<Lien>) -> Option<[u8; 128]> {
+        if !matches!(p, Profil::I219Tgp | Profil::AlxB0) || g == 0 {
+            return None;
+        }
+        let mut w = [0; 128];
+        w[0] = if lien.is_some() { 7 } else { 8 };
+        w[8..16].copy_from_slice(&g.to_le_bytes());
+        for i in 0..=4 {
+            let champ = match lien {
+                Some(l) => registres::moteurs(p, l, i).ok()?,
+                None => registres::arret(p, i),
+            };
+            let Some(c) = champ else {
+                return (i != 0).then_some(w);
+            };
+            if i == 4 {
+                return None;
+            }
+            let a = 16 + 12 * i;
+            w[a..a + 2].copy_from_slice(&c.offset.to_le_bytes());
+            w[a + 4..a + 8].copy_from_slice(&c.masque.to_le_bytes());
+            w[a + 8..a + 12].copy_from_slice(&c.bits.to_le_bytes());
+        }
+        None
+    }
+
+    impl Cycle {
+        /// Consommer le cycle même si le retour manque. Dans ce profil RAM
+        /// époque et incarnation portent la même génération. Seul un arrêt
+        /// corrélé permet de proposer les soldes au courtier. Celui-ci garde
+        /// ses propres comptes et la décision de restitution. Un écho correct
+        /// ne démontre ni repos matériel ni extinction des écritures postées.
+        pub fn arreter_et_sceller_ram<E>(
+            self,
+            b: Binding,
+            transport: impl FnOnce([u8; 128]) -> Result<([u8; 128], u64), E>,
+        ) -> Result<Option<[u64; 2]>, E> {
+            if b != self.port.bail || b.epoch != b.incarnation {
+                return Ok(None);
+            }
+            let Some(ordre) = commande(self.port.profil, b.incarnation, None) else {
+                return Ok(None);
+            };
+            let (reponse, taille) = transport(ordre)?;
+            if !retour(&ordre, &reponse, taille) {
+                return Ok(None);
+            }
+            Ok(self.sceller(b))
+        }
+    }
+}
