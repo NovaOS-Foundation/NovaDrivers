@@ -29,6 +29,8 @@ pub struct Descripteur {
 }
 
 pub struct Port {
+    #[cfg(net2_ram)]
+    reseau_ram: Option<fn(&[u8], bool) -> bool>,
     profil: Profil,
     configuration: usize,
     bail: Binding,
@@ -83,6 +85,8 @@ impl Port {
             station,
             pair,
             ethertype,
+            #[cfg(net2_ram)]
+            reseau_ram: None,
             configuration: 0,
             etat: Etat::Preparation,
             lien: Lien::Coupe,
@@ -163,12 +167,55 @@ impl Port {
         self.etat = Etat::Quarantaine;
         Err(Erreur::Quarantaine)
     }
+    /// Enveloppe réseau du banc sans accès matériel. Une seule politique,
+    /// figée avant la première proposition. Le décodeur NovaNet vérifie
+    /// aussi les couples IP/port, les longueurs et les sommes de contrôle.
+    #[cfg(net2_ram)]
+    pub fn reseau_ram(
+        &mut self,
+        b: Binding,
+        verifier: fn(&[u8], bool) -> bool,
+    ) -> Result<(), Erreur> {
+        if self.bail != b
+            || b.boot != *b"NET2-ISOLATION01"
+            || self.etat != Etat::Preparation
+            || self.configuration != 0
+            || self.reseau_ram.is_some()
+            || !matches!(self.profil, Profil::I219Tgp | Profil::AlxB0)
+            || self.station != [0x52, 0x54, 0, 0x12, 0x34, 0x56]
+            || self.pair != [2, 0x4e, 0x56, 0, 0, 1]
+        {
+            return Err(Erreur::Liaison);
+        }
+        self.reseau_ram = Some(verifier);
+        Ok(())
+    }
+
+    /// Compteurs des prêts encore imputés, y compris en quarantaine.
+    #[cfg(net2_ram)]
+    pub fn en_vol_ram(&self) -> [u64; 2] {
+        [self.prod_tx - self.cons_tx, self.prod_rx - self.cons_rx]
+    }
+
     fn filtre(&self, trame: &[u8], tx: bool) -> bool {
         let (src, dst) = if tx {
             (self.station, self.pair)
         } else {
             (self.pair, self.station)
         };
+        #[cfg(net2_ram)]
+        if let Some(verifier) = self.reseau_ram {
+            return (60..=FRAME).contains(&trame.len())
+                && trame[6..12] == src
+                && (trame[..6] == dst
+                    || tx
+                        && matches!(
+                            (&trame[..6], &trame[12..14]),
+                            ([255, 255, 255, 255, 255, 255], [8, 0 | 6])
+                                | ([51, 51, 255, 0, 0, 2] | [51, 51, 0, 1, 0, 2], [134, 221])
+                        ))
+                && verifier(trame, tx);
+        }
         (14..=FRAME).contains(&trame.len())
             && trame[..6] == dst
             && trame[6..12] == src

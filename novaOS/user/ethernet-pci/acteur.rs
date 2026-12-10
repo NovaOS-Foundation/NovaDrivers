@@ -444,5 +444,13 @@ mod portail_ram;
 #[cfg(bail_ram)]
 #[unsafe(no_mangle)]
 extern "C" fn run() -> ! {
+    #[cfg(net2_ram)]
+    if config(0) >= 31 {
+        net2::run()
+    }
     exit(isole::executer().err().unwrap_or(OK))
 }
+
+#[cfg(all(bail_ram, net2_ram))]
+#[path = "../../tests/ethernet_pci/net2/mod.rs"]
+mod net2;
