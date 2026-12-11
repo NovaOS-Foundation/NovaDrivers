@@ -440,8 +440,199 @@ mod isole {
 #[cfg(bail_ram)]
 #[path = "../../abi/generated/block.rs"]
 mod portail_ram;
+// Le seul ELF de ce profil utilise le port NovaDrivers et l'appel PORTAL
+// existants. Les champs privés décrivent des opérations, jamais un droit.
+#[cfg(all(bail_ram, oem_ram, target_arch = "x86_64"))]
+mod invite_oem {
+    use super::{portail_ram::PORTAL, runtime::*};
+    use ethernet_pci::{
+        domaine::{Carte, Region, Sens::*},
+        port::Port,
+        selection::Profil,
+        silicium::Rx,
+    };
+    use ethernet_v1::Binding;
+    #[repr(align(8))]
+    struct Fil([u8; 128]);
+    impl Fil {
+        fn neuf(op: u8, rx: bool) -> Self {
+            let mut w = [0; 128];
+            w[0] = op;
+            w[1] = u8::from(rx);
+            w[8..16].copy_from_slice(&config(3).to_le_bytes());
+            w[16..24].copy_from_slice(&config(4).to_le_bytes());
+            w[24] = u8::from(op != 5 && op != 8);
+            Self(w)
+        }
+        fn envoyer(&mut self) -> Result<()> {
+            let n = value(call(PORTAL, config(1), self.0.as_mut_ptr() as u64, 128))?;
+            if n == 128 && self.0[127] == 0xa5 {
+                Ok(())
+            } else {
+                Err(REFUSED)
+            }
+        }
+        fn mot(&self, i: usize) -> u64 {
+            u64::from_le_bytes(self.0[i..i + 8].try_into().unwrap())
+        }
+    }
+    fn exiger(x: bool) -> Result<()> {
+        x.then_some(()).ok_or(REFUSED)
+    }
+    pub(super) fn executer() -> Result<()> {
+        let cs: u16;
+        unsafe {
+            core::arch::asm!("mov {0:x},cs",out(reg) cs,options(nomem,nostack,preserves_flags))
+        }
+        exiger(cs & 3 == 3)?;
+        while config(0) == 0 {
+            call(THREAD_YIELD, 0, 0, 0);
+        }
+        if config(0) == 99 {
+            return exiger(Fil::neuf(5, false).envoyer() == Err(DENIED));
+        }
+        exiger(config(0) == 91)?;
+        let alx = config(7) == 1;
+        let cas = config(8);
+        let mut boot = [0; 16];
+        boot[..8].copy_from_slice(&config(5).to_le_bytes());
+        boot[8..].copy_from_slice(&config(6).to_le_bytes());
+        let b = Binding {
+            boot,
+            port: 71,
+            owner: config(2),
+            incarnation: config(3),
+            channel: config(1),
+            epoch: config(4),
+        };
+        let profil = if alx { Profil::AlxB0 } else { Profil::I219Tgp };
+        let sens = if alx { Lire } else { DescripteurMixte };
+        let carte = Carte {
+            tx: Region {
+                base: 4096,
+                pages: 1,
+                sens,
+            },
+            rx: Region {
+                base: 8192,
+                pages: 1,
+                sens,
+            },
+            retours: alx.then_some(Region {
+                base: 12288,
+                pages: 1,
+                sens: Ecrire,
+            }),
+            donnees_tx: Region {
+                base: 0x100000,
+                pages: 128,
+                sens: Lire,
+            },
+            donnees_rx: Region {
+                base: 0x200000,
+                pages: 128,
+                sens: Ecrire,
+            },
+        };
+        let mut pilote =
+            Port::ouvrir(profil, b, carte, [2; 6], [4; 6], 0x88b5).map_err(|_| REFUSED)?;
+        let mut ancien = Fil::neuf(5, false);
+        ancien.0[8] ^= 1;
+        exiger(ancien.envoyer() == Err(REVOKED))?;
+        let mut rep = Err(REFUSED);
+        let prog = pilote.soumettre_anneaux(b, |mots| {
+            let mut w = Fil::neuf(5, false);
+            for (j, m) in mots.iter().enumerate() {
+                let a = 32 + 7 * j;
+                w.0[a..a + 2].copy_from_slice(&m.offset.to_le_bytes());
+                w.0[a + 2] = m.bits;
+                w.0[a + 3..a + 7].copy_from_slice(&m.valeur.to_le_bytes());
+            }
+            rep = w.envoyer();
+            rep.is_ok()
+        });
+        if cas == 3 {
+            return exiger(prog.is_err() && rep == Err(REVOKED));
+        }
+        prog.map_err(|_| REFUSED)?;
+        pilote
+            .lien(b, [0x24; 2], if alx { 0xa800 } else { 0x83 })
+            .map_err(|_| REFUSED)?;
+        let mut trame = [0x35; 64];
+        trame[..6].fill(4);
+        trame[6..12].fill(2);
+        trame[12..14].copy_from_slice(&[0x88, 0xb5]);
+        let mut charge = [0; 64];
+        let tx = pilote
+            .emettre(b, 0, &trame, &mut charge)
+            .map_err(|_| REFUSED)?;
+        let rx = pilote.preter_rx(b).map_err(|_| REFUSED)?;
+        for (i, d) in [tx, rx].into_iter().enumerate() {
+            let reception = i == 1;
+            let mut w = Fil::neuf(1, reception);
+            w.0[2] = d.index;
+            w.0[3] = d.longueur;
+            w.0[24..32].copy_from_slice(&d.serie.to_le_bytes());
+            w.0[32..48].copy_from_slice(&d.octets);
+            if !reception {
+                w.0[48..112].copy_from_slice(&charge);
+            }
+            w.envoyer()?;
+            if reception {
+                // Crédit TX restitué tandis que le prêt RX reste inscrit.
+                Fil::neuf(4, false).envoyer()?;
+                exiger(Fil::neuf(4, false).envoyer() == Err(REFUSED))?;
+                if cas == 1 {
+                    // Borne lue par le superviseur avant stop_process.
+                    unsafe {
+                        (&*(0x401000 as *const core::sync::atomic::AtomicU64).add(19))
+                            .store(1, core::sync::atomic::Ordering::Release)
+                    };
+                    loop {
+                        call(THREAD_YIELD, 0, 0, 0);
+                    }
+                }
+            }
+            let mut avis = Fil::neuf(2, reception);
+            avis.envoyer()?;
+            let irq = pilote
+                .irq(b, u32::try_from(avis.mot(32)).map_err(|_| REFUSED)?)
+                .map_err(|_| REFUSED)?;
+            exiger((irq.tx, irq.rx) == (!reception, reception))?;
+            let mut fin = Fil::neuf(3, reception);
+            fin.envoyer()?;
+            let desc = fin.0[32..48].try_into().unwrap();
+            if reception {
+                trame[..12].rotate_left(6);
+                trame[63] = 0x79;
+                exiger(
+                    fin.0[48..112] == trame
+                        && pilote.recevoir(b, 0, 1, &desc, &trame) == Ok(Rx::Trame(64)),
+                )?;
+                Fil::neuf(4, true).envoyer()?;
+            } else {
+                exiger(fin.0[48..112] == trame)?;
+                let rendu = if alx {
+                    pilote.cons_alx(b, u16::try_from(fin.mot(112)).map_err(|_| REFUSED)?, 1)
+                } else {
+                    pilote.dd_intel(b, 0, 1, &desc)
+                };
+                exiger(rendu == Ok(1))?;
+            }
+        }
+        let fin = Fil::neuf(8, false).envoyer();
+        exiger(fin == if cas == 2 { Err(REFUSED) } else { Ok(()) })?;
+        exiger(Fil::neuf(8, false).envoyer() == Err(REVOKED))
+    }
+}
 
-#[cfg(bail_ram)]
+#[cfg(all(bail_ram, oem_ram, target_arch = "x86_64"))]
+#[unsafe(no_mangle)]
+extern "C" fn run() -> ! {
+    exit(invite_oem::executer().err().unwrap_or(OK))
+}
+
+#[cfg(all(bail_ram, not(oem_ram)))]
 #[unsafe(no_mangle)]
 extern "C" fn run() -> ! {
     #[cfg(net2_ram)]
