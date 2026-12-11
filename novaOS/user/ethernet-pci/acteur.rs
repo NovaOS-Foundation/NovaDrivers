@@ -485,7 +485,7 @@ mod invite_oem {
     fn exiger(x: bool) -> Result<()> {
         x.then_some(()).ok_or(REFUSED)
     }
-    fn deposer(rx: bool, d: ethernet_pci::port::Descripteur, charge: &[u8; 64]) -> Result<()> {
+    fn deposer(rx: bool, d: &ethernet_pci::port::Descripteur, charge: &[u8; 64]) -> Result<()> {
         let mut f = Fil::case(1, rx, d.serie);
         exiger(f.0[2] == d.index)?;
         f.0[3] = d.longueur;
@@ -532,56 +532,68 @@ mod invite_oem {
             let mut charge = [0; 64];
             let tx = p.emettre(b, 0, &octets, &mut charge).map_err(|_| REFUSED)?;
             exiger(tx.serie == rang && tx.index == index)?;
-            deposer(false, tx, &charge)?;
-            Fil::case(2, false, rang).envoyer()?;
             let rx = p.preter_rx(b).map_err(|_| REFUSED)?;
             exiger(rx.serie == rang && rx.index == index)?;
-            deposer(true, rx, &[0; 64])?;
+            let rx_premier = rang % 2 == 0;
+            let ordre = [rx_premier, !rx_premier];
+            for (i, &reception) in ordre.iter().enumerate() {
+                let d = if reception { &rx } else { &tx };
+                deposer(reception, d, &charge)?;
+                if i == 0 {
+                    Fil::case(2, reception, rang).envoyer()?;
+                }
+            }
             if rang == 1 {
+                let mut perime = Fil::case(2, false, rang);
+                perime.0[8] ^= 1;
+                exiger(perime.envoyer() == Err(REVOKED))?;
                 exiger(Fil::case(2, false, rang).envoyer() == Err(REFUSED))?;
                 exiger(Fil::case(2, true, rang).envoyer() == Err(WOULD_BLOCK))?;
                 exiger(Fil::case(3, false, rang).envoyer() == Err(WOULD_BLOCK))?;
             }
-            recevoir_avis(p, b, alx, false)?;
-            let mut fin = Fil::case(3, false, rang);
-            fin.envoyer()?;
-            exiger(fin.0[48..112] == octets)?;
-            let solde = if alx {
-                p.cons_alx(b, u16::try_from(fin.mot(112)).map_err(|_| REFUSED)?, rang)
-            } else {
-                p.dd_intel(b, index, rang, &fin.0[32..48].try_into().unwrap())
-            };
-            exiger(solde == Ok(1))?;
-            if rang % 2 == 1 {
-                Fil::case(4, false, rang).envoyer()?;
-            }
-            Fil::case(2, true, rang).envoyer()?;
-            if cas == 7 {
-                unsafe {
-                    (&*(0x401000 as *const core::sync::atomic::AtomicU64).add(19))
-                        .store(1, core::sync::atomic::Ordering::Release);
+            for (i, &reception) in ordre.iter().enumerate() {
+                if i == 1 {
+                    Fil::case(2, reception, rang).envoyer()?;
                 }
-                loop {
-                    call(THREAD_YIELD, 0, 0, 0);
+                if reception && cas == 7 {
+                    unsafe {
+                        (&*(0x401000 as *const core::sync::atomic::AtomicU64).add(19))
+                            .store(1, core::sync::atomic::Ordering::Release)
+                    };
+                    loop {
+                        call(THREAD_YIELD, 0, 0, 0);
+                    }
                 }
-            }
-            if cas == 8 {
-                exiger(receive_for(config(9), TIMEOUT).err() == Some(CANCELLED))?;
-                return exiger(Fil::case(3, true, rang).envoyer().is_err());
-            }
-            recevoir_avis(p, b, alx, true)?;
-            let mut fin = Fil::case(3, true, rang);
-            fin.envoyer()?;
-            octets[..12].rotate_left(6);
-            octets[63] = 0x79;
-            exiger(
-                fin.0[48..112] == octets
-                    && p.recevoir(b, index, rang, &fin.0[32..48].try_into().unwrap(), &octets)
-                        == Ok(Rx::Trame(64)),
-            )?;
-            Fil::case(4, true, rang).envoyer()?;
-            if rang % 2 == 0 {
-                Fil::case(4, false, rang).envoyer()?;
+                if reception && cas == 8 {
+                    exiger(receive_for(config(9), TIMEOUT).err() == Some(CANCELLED))?;
+                    return exiger(Fil::case(3, true, rang).envoyer() == Err(DENIED));
+                }
+                recevoir_avis(p, b, alx, reception)?;
+                let mut fin = Fil::case(3, reception, rang);
+                fin.envoyer()?;
+                let desc = fin.0[32..48].try_into().unwrap();
+                if reception {
+                    let mut attendu = octets;
+                    attendu[..12].rotate_left(6);
+                    attendu[63] = 0x79;
+                    if rx_premier {
+                        attendu[14..22].copy_from_slice(&(rang - 1).to_le_bytes());
+                        attendu[22..30].copy_from_slice(&rang.to_le_bytes());
+                    }
+                    exiger(
+                        fin.0[48..112] == attendu
+                            && p.recevoir(b, index, rang, &desc, &attendu) == Ok(Rx::Trame(64)),
+                    )?;
+                } else {
+                    exiger(fin.0[48..112] == octets)?;
+                    let rendu = if alx {
+                        p.cons_alx(b, u16::try_from(fin.mot(112)).map_err(|_| REFUSED)?, rang)
+                    } else {
+                        p.dd_intel(b, index, rang, &desc)
+                    };
+                    exiger(rendu == Ok(1))?;
+                }
+                Fil::case(4, reception, rang).envoyer()?;
             }
             if matches!(rang, 1 | 257 | 513) {
                 exiger(Fil::case(4, true, rang).envoyer() == Err(REFUSED))?;
