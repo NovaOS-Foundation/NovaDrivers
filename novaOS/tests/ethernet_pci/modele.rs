@@ -192,6 +192,26 @@ impl Bus {
     }
 }
 
+// Le même modèle peut consommer directement les cadres du registre
+// privilégié du banc hôte. Ces opérations du périphérique simulé sont
+// exécutées hors de la section critique de l'unité.
+pub trait MemoireNic {
+    fn dma(&self, adresse: u64, n: usize, sens: u8) -> bool;
+    fn copie(&self, adresse: u64, n: usize) -> Vec<u8>;
+    fn cpu(&mut self, adresse: u64, contenu: &[u8]);
+}
+impl MemoireNic for Bus {
+    fn dma(&self, adresse: u64, n: usize, sens: u8) -> bool {
+        Bus::dma(self, adresse, n, sens)
+    }
+    fn copie(&self, adresse: u64, n: usize) -> Vec<u8> {
+        Bus::copie(self, adresse, n)
+    }
+    fn cpu(&mut self, adresse: u64, contenu: &[u8]) {
+        Bus::cpu(self, adresse, contenu)
+    }
+}
+
 pub struct Nic {
     pub intel: bool,
     regs: BTreeMap<u16, u32>,
@@ -304,7 +324,7 @@ impl Nic {
         required.iter().all(|(k, v)| self.regs.get(k) == Some(v))
             && (self.intel || self.charge == Some(core::array::from_fn(|i| required[i].1)))
     }
-    pub fn transmettre(&mut self, b: &mut Bus) -> Vec<u8> {
+    pub fn transmettre(&mut self, b: &mut impl MemoireNic) -> Vec<u8> {
         let base = if self.intel { 0x3800 } else { 0x1580 };
         let tail = if self.intel { 0x3818 } else { 0x15f2 };
         assert_ne!(self.regs[&tail], u32::from(self.tx));
@@ -337,7 +357,7 @@ impl Nic {
         self.tx = self.tx.wrapping_add(1);
         b.copie(addr, len as usize)
     }
-    pub fn injecter(&mut self, b: &mut Bus, data: &[u8]) -> [u8; 16] {
+    pub fn injecter(&mut self, b: &mut impl MemoireNic, data: &[u8]) -> [u8; 16] {
         let (base, t, step) = if self.intel {
             (0x2800, 0x2818, 16)
         } else {
