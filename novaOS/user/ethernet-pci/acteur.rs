@@ -615,6 +615,11 @@ mod invite_oem {
         while config(0) == 0 {
             call(THREAD_YIELD, 0, 0, 0);
         }
+        if config(0) == 98 {
+            exiger(Fil::neuf(2,false).envoyer() == Err(DENIED))?;
+            exiger(receive_for(config(2),0).err() == Some(DENIED))?;
+            return exiger(receive_for(config(3),0).err() == Some(WOULD_BLOCK));
+        }
         if config(0) == 99 {
             return exiger(Fil::neuf(5, false).envoyer() == Err(DENIED));
         }
