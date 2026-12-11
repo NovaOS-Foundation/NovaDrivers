@@ -464,6 +464,12 @@ mod invite_oem {
             w[24] = u8::from(op != 5 && op != 8);
             Self(w)
         }
+        fn case(op: u8, rx: bool, rang: u64) -> Self {
+            let mut f = Self::neuf(op, rx);
+            f.0[2] = ((rang - 1) % 256) as u8;
+            f.0[24..32].copy_from_slice(&rang.to_le_bytes());
+            f
+        }
         fn envoyer(&mut self) -> Result<()> {
             let n = value(call(PORTAL, config(1), self.0.as_mut_ptr() as u64, 128))?;
             if n == 128 && self.0[127] == 0xa5 {
@@ -478,6 +484,115 @@ mod invite_oem {
     }
     fn exiger(x: bool) -> Result<()> {
         x.then_some(()).ok_or(REFUSED)
+    }
+    fn deposer(rx: bool, d: ethernet_pci::port::Descripteur, charge: &[u8; 64]) -> Result<()> {
+        let mut f = Fil::case(1, rx, d.serie);
+        exiger(f.0[2] == d.index)?;
+        f.0[3] = d.longueur;
+        f.0[32..48].copy_from_slice(&d.octets);
+        if !rx {
+            f.0[48..112].copy_from_slice(charge);
+        }
+        f.envoyer()
+    }
+    fn recevoir_avis(p: &mut Port, b: Binding, alx: bool, rx: bool) -> Result<()> {
+        let m = receive_for(config(9), TIMEOUT)?;
+        let cause = match (alx, rx) {
+            (true, true) => 0x10000,
+            (true, false) => 0x8000,
+            (false, true) => 128,
+            (false, false) => 1,
+        };
+        exiger(
+            m.kind == 2
+                && m.len == 0
+                && m.aux == cause
+                && m.handle == 0
+                && m.tag == 0
+                && m.payload == [0; 128],
+        )?;
+        let irq = p.irq(b, cause as u32).map_err(|_| REFUSED)?;
+        exiger((irq.tx, irq.rx) == (!rx, rx))
+    }
+    fn prolonge(p: &mut Port, b: Binding, alx: bool, cas: u64) -> Result<()> {
+        let n = match cas {
+            4 | 9 => 2,
+            5 => 257,
+            6 => 513,
+            7 | 8 => 1,
+            _ => return Err(REFUSED),
+        };
+        for rang in 1u64..=n {
+            let index = ((rang - 1) % 256) as u8;
+            let mut octets = [0x35; 64];
+            octets[..6].fill(4);
+            octets[6..12].fill(2);
+            octets[12..14].copy_from_slice(&[0x88, 0xb5]);
+            octets[14..22].copy_from_slice(&rang.to_le_bytes());
+            let mut charge = [0; 64];
+            let tx = p.emettre(b, 0, &octets, &mut charge).map_err(|_| REFUSED)?;
+            exiger(tx.serie == rang && tx.index == index)?;
+            deposer(false, tx, &charge)?;
+            Fil::case(2, false, rang).envoyer()?;
+            let rx = p.preter_rx(b).map_err(|_| REFUSED)?;
+            exiger(rx.serie == rang && rx.index == index)?;
+            deposer(true, rx, &[0; 64])?;
+            if rang == 1 {
+                exiger(Fil::case(2, false, rang).envoyer() == Err(REFUSED))?;
+                exiger(Fil::case(2, true, rang).envoyer() == Err(WOULD_BLOCK))?;
+                exiger(Fil::case(3, false, rang).envoyer() == Err(WOULD_BLOCK))?;
+            }
+            recevoir_avis(p, b, alx, false)?;
+            let mut fin = Fil::case(3, false, rang);
+            fin.envoyer()?;
+            exiger(fin.0[48..112] == octets)?;
+            let solde = if alx {
+                p.cons_alx(b, u16::try_from(fin.mot(112)).map_err(|_| REFUSED)?, rang)
+            } else {
+                p.dd_intel(b, index, rang, &fin.0[32..48].try_into().unwrap())
+            };
+            exiger(solde == Ok(1))?;
+            if rang % 2 == 1 {
+                Fil::case(4, false, rang).envoyer()?;
+            }
+            Fil::case(2, true, rang).envoyer()?;
+            if cas == 7 {
+                unsafe {
+                    (&*(0x401000 as *const core::sync::atomic::AtomicU64).add(19))
+                        .store(1, core::sync::atomic::Ordering::Release);
+                }
+                loop {
+                    call(THREAD_YIELD, 0, 0, 0);
+                }
+            }
+            if cas == 8 {
+                exiger(receive_for(config(9), TIMEOUT).err() == Some(CANCELLED))?;
+                return exiger(Fil::case(3, true, rang).envoyer().is_err());
+            }
+            recevoir_avis(p, b, alx, true)?;
+            let mut fin = Fil::case(3, true, rang);
+            fin.envoyer()?;
+            octets[..12].rotate_left(6);
+            octets[63] = 0x79;
+            exiger(
+                fin.0[48..112] == octets
+                    && p.recevoir(b, index, rang, &fin.0[32..48].try_into().unwrap(), &octets)
+                        == Ok(Rx::Trame(64)),
+            )?;
+            Fil::case(4, true, rang).envoyer()?;
+            if rang % 2 == 0 {
+                Fil::case(4, false, rang).envoyer()?;
+            }
+            if matches!(rang, 1 | 257 | 513) {
+                exiger(Fil::case(4, true, rang).envoyer() == Err(REFUSED))?;
+                if rang > 256 {
+                    exiger(Fil::case(2, true, rang - 256).envoyer() == Err(REFUSED))?;
+                }
+            }
+        }
+        let resultat = Fil::neuf(8, false).envoyer();
+        exiger(resultat == if cas == 9 { Err(REFUSED) } else { Ok(()) })?;
+        exiger(Fil::neuf(8, false).envoyer() == Err(REVOKED))
     }
     pub(super) fn executer() -> Result<()> {
         let cs: u16;
@@ -558,6 +673,9 @@ mod invite_oem {
         pilote
             .lien(b, [0x24; 2], if alx { 0xa800 } else { 0x83 })
             .map_err(|_| REFUSED)?;
+        if cas >= 4 {
+            return prolonge(&mut pilote, b, alx, cas);
+        }
         let mut trame = [0x35; 64];
         trame[..6].fill(4);
         trame[6..12].fill(2);
