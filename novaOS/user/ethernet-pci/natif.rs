@@ -130,10 +130,28 @@ fn collecter(cle: u64, p: Profil) -> Result<[u8; 60]> {
     }
     Ok(dst)
 }
+// Le bit privé invite à récolter. Seul PORTAL contrôle cause, DD et indices.
+fn attendre_progres() -> Result<()> {
+    let m = receive_for(config(11), 2500)?;
+    if m.kind != 2 || m.len != 0 || m.aux != 1 || m.tag != 0 || m.handle != 0 || m.payload != [0; 128] {
+        return Err(REFUSED);
+    }
+    Ok(())
+}
+
 fn recevoir<const N: usize>(cle: u64, p: Profil, dst: &mut [u8]) -> Result<usize> {
     let mut m = Message([0; N]);
     m.0[0] = 3;
+    if rpc(cle, &mut m) != Err(DENIED) {
+        return Err(REFUSED);
+    }
+    attendre_progres()?;
     rpc(cle, &mut m)?;
+    let mut doublon = Message([0; N]);
+    doublon.0[0] = 3;
+    if rpc(cle, &mut doublon) != Err(DENIED) {
+        return Err(REFUSED);
+    }
     let desc = m.0[24..40].try_into().unwrap();
     let Ok(Rx::Trame(n)) = silicium::retour_rx(p, 0, desc) else {
         return Err(REFUSED);
@@ -150,7 +168,7 @@ fn fermer(cle: u64) -> Result<()> {
     let mut m = Message([0; 128]);
     m.0[0] = 4;
     rpc(cle, &mut m)?;
-    if rpc(cle, &mut m) != Err(REVOKED) {
+    if rpc(cle, &mut m) != Err(REVOKED) || !matches!(receive_for(config(11), 1), Err(DENIED | REVOKED)) {
         return Err(REFUSED);
     }
     Ok(())
@@ -227,6 +245,7 @@ impl crate::commun::Backend for Adaptateur {
         if config(4) == 3 {
             let mut m = Message([0; 1560]);
             m.0[0] = 3;
+            attendre_progres()?;
             rpc(self.cle, &mut m)?;
             if m.0[20] & 15 != 1 {
                 return Err(REFUSED);
