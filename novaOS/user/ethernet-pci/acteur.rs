@@ -443,7 +443,11 @@ mod portail_ram;
 // Le seul ELF de ce profil utilise le port NovaDrivers et l'appel PORTAL
 // existants. Les champs privés décrivent des opérations, jamais un droit.
 #[cfg(all(bail_ram, oem_ram, target_arch = "x86_64"))]
+#[path = "../ethernet/ipv4.rs"]
+mod ipv4_oem;
+#[cfg(all(bail_ram, oem_ram, target_arch = "x86_64"))]
 mod invite_oem {
+    use super::ipv4_oem as ipv4;
     use super::{portail_ram::PORTAL, runtime::*};
     use ethernet_pci::{
         domaine::{Carte, Region, Sens::*},
@@ -514,6 +518,108 @@ mod invite_oem {
         let irq = p.irq(b, cause as u32).map_err(|_| REFUSED)?;
         exiger((irq.tx, irq.rx) == (!rx, rx))
     }
+    // Même sélecteur et même en-tête. Les octets de sortie au-delà de
+    // la longueur livrée restent des sentinelles appartenant au pilote.
+    #[repr(C, align(8))]
+    struct Enveloppe {
+        entete: Fil,
+        corps: [u8; ethernet_v1::wire::FRAME],
+        voisin: u8,
+    }
+    impl Enveloppe {
+        fn neuve(op: u8, rx: bool, rang: u64) -> Self {
+            Self { entete: Fil::case(op, rx, rang), corps: [0xcc; ethernet_v1::wire::FRAME], voisin: 0x7d }
+        }
+        fn envoyer(&mut self, n: usize) -> Result<usize> {
+            exiger(n <= self.corps.len())?;
+            let rep = value(call(PORTAL, config(1), self as *mut Self as u64, (128 + n) as u64))?;
+            exiger(self.entete.0[127] == 0xa5 && self.voisin == 0x7d)?;
+            usize::try_from(rep).map_err(|_| REFUSED)
+        }
+    }
+
+    fn variables(p: &mut Port, b: Binding, alx: bool, cas: u64) -> Result<()> {
+        for (i, n) in [5, 115].into_iter().enumerate() {
+            let seq = i as u16 + 1;
+            let rang = u64::from(seq);
+            let donnees = core::array::from_fn::<_,115,_>(|j| (j as u8).wrapping_add(seq as u8));
+            let message = ipv4::Message {kind: ipv4::Kind::Request, id: 0x2511, seq, data: &donnees[..n]};
+            let mut trame = [0; ethernet_v1::wire::FRAME];
+            let fil = ipv4::encode_between(&message, &mut trame, [2;6], [4;6], ipv4::LOCAL_IP, ipv4::PEER_IP).ok_or(REFUSED)?;
+            // La longueur IPv4 exclut le bourrage Ethernet déjà fait par NovaNet.
+            let utile = 14 + usize::from(u16::from_be_bytes([trame[16], trame[17]]));
+            exiger(fil == utile.max(60) && trame[utile..fil].iter().all(|v| *v == 0))?;
+            let mut charge = [0xcc; ethernet_v1::wire::FRAME];
+            let tx = p.emettre(b, 0, &trame[..utile], &mut charge).map_err(|_| REFUSED)?;
+            exiger(charge[..fil] == trame[..fil] && charge[fil] == 0xcc)?;
+            let rx = p.preter_rx(b).map_err(|_| REFUSED)?;
+            let mut offre = Enveloppe::neuve(1, false, rang);
+            offre.entete.0[3] = tx.longueur;
+            offre.entete.0[32..48].copy_from_slice(&tx.octets);
+            offre.corps[..utile].copy_from_slice(&charge[..utile]);
+            if i == 0 {
+                offre.entete.0[4..6].copy_from_slice(&2049u16.to_le_bytes());
+                exiger(offre.envoyer(utile) == Err(BAD_ARGUMENT))?;
+            }
+            offre.entete.0[4..6].copy_from_slice(&(utile as u16).to_le_bytes());
+            exiger(offre.envoyer(utile)? == 128)?;
+            Fil::case(2, false, rang).envoyer()?;
+            let mut pret = Fil::case(1, true, rang);
+            pret.0[3] = rx.longueur;
+            pret.0[32..48].copy_from_slice(&rx.octets);
+            // Pour la discordance, produire le mauvais RRD seulement après
+            // le solde TX : une faute RX ne peut annuler ce solde confirmé.
+            if cas != 12 { pret.envoyer()?; }
+            for reception in [false, true] {
+                if reception {
+                    if cas == 12 {
+                        pret.envoyer()?;
+                        exiger(Fil::case(2, true, rang).envoyer() == Err(REFUSED))?;
+                        return exiger(Fil::case(4, true, rang).envoyer().is_err());
+                    }
+                    Fil::case(2, true, rang).envoyer()?;
+                    if cas == 13 {
+                        unsafe { (&*(0x401000 as *const core::sync::atomic::AtomicU64).add(19)).store(1, core::sync::atomic::Ordering::Release) };
+                        loop { call(THREAD_YIELD, 0, 0, 0); }
+                    }
+                }
+                recevoir_avis(p, b, alx, reception)?;
+                let cap = if reception && cas == 11 { fil - 1 } else { ethernet_v1::wire::FRAME };
+                let mut reponse = Enveloppe::neuve(3, reception, rang);
+                reponse.entete.0[6..8].copy_from_slice(&(cap as u16).to_le_bytes());
+                let retour = reponse.envoyer(cap);
+                if reception && cas == 11 {
+                    exiger(retour == Err(REFUSED) && reponse.corps.iter().all(|v| *v == 0xcc))?;
+                    return exiger(Fil::case(4, true, rang).envoyer().is_err());
+                }
+                exiger(retour? == 128 + fil)?;
+                let entete = &reponse.entete.0;
+                let originelle = usize::from(u16::from_le_bytes([entete[4],entete[5]]));
+                let livres = usize::from(u16::from_le_bytes([entete[6],entete[7]]));
+                exiger(livres == fil && originelle == if reception { fil } else { utile }
+                    && reponse.corps[livres..].iter().all(|v| *v == 0xcc))?;
+                let desc = entete[32..48].try_into().unwrap();
+                if reception {
+                    let mut attendu = [0; ethernet_v1::wire::FRAME];
+                    let echo = ipv4::Message {kind: ipv4::Kind::Reply, ..message};
+                    let longueur = ipv4::encode_between(&echo, &mut attendu, [4;6], [2;6], ipv4::PEER_IP, ipv4::LOCAL_IP).ok_or(REFUSED)?;
+                    exiger(longueur == livres && reponse.corps[..livres] == attendu[..livres]
+                        && p.recevoir(b, rx.index, rang, &desc, &reponse.corps[..livres]) == Ok(Rx::Trame(livres)))?;
+                } else {
+                    exiger(reponse.corps[..livres] == charge[..fil])?;
+                    let credit = if alx {
+                        p.cons_alx(b, u16::try_from(reponse.entete.mot(112)).map_err(|_| REFUSED)?, rang)
+                    } else { p.dd_intel(b, tx.index, rang, &desc) };
+                    exiger(credit == Ok(1))?;
+                }
+                Fil::case(4, reception, rang).envoyer()?;
+                exiger(Fil::case(4, reception, rang).envoyer() == Err(REFUSED))?;
+            }
+        }
+        Fil::neuf(8, false).envoyer()?;
+        exiger(Fil::neuf(8, false).envoyer() == Err(REVOKED))
+    }
+
     fn prolonge(p: &mut Port, b: Binding, alx: bool, cas: u64) -> Result<()> {
         let n = match cas {
             4 | 9 => 2,
@@ -667,7 +773,7 @@ mod invite_oem {
             },
         };
         let mut pilote =
-            Port::ouvrir(profil, b, carte, [2; 6], [4; 6], 0x88b5).map_err(|_| REFUSED)?;
+            Port::ouvrir(profil, b, carte, [2; 6], [4; 6], if cas >= 10 { 0x0800 } else { 0x88b5 }).map_err(|_| REFUSED)?;
         let mut ancien = Fil::neuf(5, false);
         ancien.0[8] ^= 1;
         exiger(ancien.envoyer() == Err(REVOKED))?;
@@ -690,6 +796,9 @@ mod invite_oem {
         pilote
             .lien(b, [0x24; 2], if alx { 0xa800 } else { 0x83 })
             .map_err(|_| REFUSED)?;
+        if cas >= 10 {
+            return variables(&mut pilote, b, alx, cas);
+        }
         if cas >= 4 {
             return prolonge(&mut pilote, b, alx, cas);
         }
