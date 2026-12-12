@@ -222,6 +222,30 @@ impl Port {
             && trame[12..14] == self.ethertype.to_be_bytes()
     }
 
+    /// Le port vient de terminer sa programmation. Aucun prêt ni engagement
+    /// antérieur ne peut réutiliser cette observation initiale.
+    pub fn sonder_initial(
+        &mut self,
+        bail: Binding,
+        id: u32,
+        lecture: &super::phy::Instantane,
+    ) -> Result<Lien, Erreur> {
+        self.actif(bail)?;
+        if self.prod_tx != 0 || self.prod_rx != 0 || self.lien != Lien::Coupe {
+            return Err(Erreur::Etat);
+        }
+        self.accepter_sondage(lecture.interpreter(self.profil, id))
+    }
+
+    fn accepter_sondage(&mut self, resultat: Option<Lien>) -> Result<Lien, Erreur> {
+        self.lien = Lien::Coupe;
+        let Some(lien) = resultat else {
+            return self.incertain();
+        };
+        self.lien = lien;
+        Ok(lien)
+    }
+
     pub fn lien(&mut self, bail: Binding, bmsr: [u16; 2], resolu: u32) -> Result<Lien, Erreur> {
         self.actif(bail)?;
         self.lien = Lien::Coupe;
@@ -549,12 +573,8 @@ impl Cycle {
         c: &mut impl super::phy::Canal,
     ) -> Result<Lien, Erreur> {
         self.pret(b)?;
-        self.port.lien = Lien::Coupe;
-        let Some(lien) = super::phy::negocie(self.port.profil, c, id) else {
-            return self.port.incertain();
-        };
-        self.port.lien = lien;
-        Ok(lien)
+        let resultat = super::phy::negocie(self.port.profil, c, id);
+        self.port.accepter_sondage(resultat)
     }
     pub fn acquitter_lien_alx(
         &mut self,

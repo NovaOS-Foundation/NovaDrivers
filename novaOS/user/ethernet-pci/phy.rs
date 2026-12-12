@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Propositions Clause 22 pour la page standard. Seul le courtier propriétaire
 //! peut les exécuter. Son propre filtre vérifie l'offset, l'opération et la valeur.
-use crate::{registres, selection::Profil, silicium::Erreur};
+use super::{registres, selection::Profil, silicium::Erreur};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LectureAnnonce {
@@ -93,7 +93,7 @@ pub(crate) fn liaison(p: Profil, c: &mut impl Canal, id: u32) -> Option<([u16; 2
     // BMSR peut mémoriser une coupure. Seule la deuxième lecture décrit
     // le lien courant. Ne pas réutiliser une ancienne résolution de vitesse.
     let b = [mot(p, c, 1)?, mot(p, c, 1)?];
-    if crate::silicium::faute_distante(b) {
+    if super::silicium::faute_distante(b) {
         return None;
     }
     let resolu = if b[1] & 0x24 != 0x24 {
@@ -130,22 +130,73 @@ pub(crate) fn cause_lien_alx(c: &mut impl Canal, id: u32) -> Option<()> {
 /// garde du courtier. Aucune relance ni écriture de registre. Rejeter une
 /// résolution MAC/PHY sans mode commun correspondant ou interrompue en cours
 /// de lecture. L'échantillon ne garantit pas la persistance du lien.
-pub(crate) fn negocie(p: Profil, c: &mut impl Canal, id: u32) -> Option<crate::silicium::Lien> {
-    use crate::silicium::Lien;
-    if identite(p, c)? != id {
+pub(crate) fn negocie(p: Profil, c: &mut impl Canal, id: u32) -> Option<super::silicium::Lien> {
+    struct CanalVerifie<'a, C>(Profil, &'a mut C);
+    impl<C: Canal> Mots for CanalVerifie<'_, C> {
+        fn lire(&mut self, r: u8) -> Option<u16> {
+            mot(self.0, self.1, r)
+        }
+        fn statut_mac(&mut self) -> Option<u32> {
+            self.1.statut_mac()
+        }
+    }
+    interpreter(p, &mut CanalVerifie(p, c), id)
+}
+
+// Les sources réelles conservent leurs vérifications de commande et de fin.
+// Le profil RAM fournit des mots observés dans l'ordre, sans commande MDIO.
+trait Mots {
+    fn lire(&mut self, r: u8) -> Option<u16>;
+    fn statut_mac(&mut self) -> Option<u32>;
+    fn identite(&mut self) -> Option<u32> {
+        let id = (u32::from(self.lire(2)?) << 16) | u32::from(self.lire(3)?);
+        (!matches!(id >> 4, 0 | 0x0fff_ffff)).then_some(id)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Instantane(pub [u32; 13]);
+
+impl Instantane {
+    /// Ordre du dialogue de famille. La place 9 contient STATUS pour TGP.
+    pub fn interpreter(&self, p: Profil, id: u32) -> Option<super::silicium::Lien> {
+        struct Lecteur<'a>(&'a Instantane, usize);
+        impl Mots for Lecteur<'_> {
+            fn lire(&mut self, r: u8) -> Option<u16> {
+                const ORDRE: [u8; 13] = [2, 3, 1, 1, 0, 4, 5, 9, 10, 17, 2, 3, 1];
+                (*ORDRE.get(self.1)? == r).then_some(())?;
+                let mot = u16::try_from(self.0.0[self.1]).ok()?;
+                self.1 += 1;
+                (mot != u16::MAX).then_some(mot)
+            }
+            fn statut_mac(&mut self) -> Option<u32> {
+                (self.1 == 9).then_some(())?;
+                self.1 += 1;
+                Some(self.0.0[9])
+            }
+        }
+        let mut lecteur = Lecteur(self, 0);
+        let lien = interpreter(p, &mut lecteur, id)?;
+        (lecteur.1 == self.0.len()).then_some(lien)
+    }
+}
+
+fn interpreter(p: Profil, c: &mut impl Mots, id: u32) -> Option<super::silicium::Lien> {
+    use super::silicium::Lien;
+    if c.identite()? != id {
         return None;
     }
-    let b = [mot(p, c, 1)?, mot(p, c, 1)?];
+    let b = [c.lire(1)?, c.lire(1)?];
     // Une coupure mémorisée avant la première lecture est possible.
     // Ne jamais ignorer une faute distante, même mémorisée.
-    if crate::silicium::faute_distante(b) || b[1] & 0x24 != 0x24 {
+    if super::silicium::faute_distante(b) || b[1] & 0x24 != 0x24 {
         return None;
     }
-    let bmcr = mot(p, c, 0)?;
-    let local = mot(p, c, 4)?;
-    let pair = mot(p, c, 5)?;
-    let gb = mot(p, c, 9)?;
-    let distant = mot(p, c, 10)?;
+    let bmcr = c.lire(0)?;
+    let local = c.lire(4)?;
+    let pair = c.lire(5)?;
+    let gb = c.lire(9)?;
+    let distant = c.lire(10)?;
     // Clause 22. AN actif, ni reset, boucle, veille, isolation, relance,
     // collision forcée, test gigabit ni défaut maître/esclave.
     if bmcr & 0xde80 != 0x1000
@@ -180,17 +231,14 @@ pub(crate) fn negocie(p: Profil, c: &mut impl Canal, id: u32) -> Option<crate::s
         return None;
     };
     let resolu = match p {
-        Profil::AlxB0 => u32::from(mot(p, c, 17)?),
+        Profil::AlxB0 => u32::from(c.lire(17)?),
         Profil::I219Tgp => c.statut_mac()?,
         _ => return None,
     };
-    let lien = crate::silicium::lien(p, b, resolu).ok()?;
+    let lien = super::silicium::lien(p, b, resolu).ok()?;
     // Une seule lecture finale pour conserver la coupure mémorisée pendant
     // le dialogue. Une seconde lecture pourrait l'effacer.
-    if lien != (Lien::Actif { mbits, duplex })
-        || identite(p, c)? != id
-        || mot(p, c, 1)? & 0x34 != 0x24
-    {
+    if lien != (Lien::Actif { mbits, duplex }) || c.identite()? != id || c.lire(1)? & 0x34 != 0x24 {
         return None;
     }
     Some(lien)

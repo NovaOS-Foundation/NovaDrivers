@@ -133,31 +133,55 @@ pub fn moteurs(
     if !matches!(mbits, 10 | 100 | 1000) || (mbits == 1000 && !duplex) {
         return Err(Erreur::Etat);
     }
-    let (offset, masque, bits) = match p {
-        Profil::AlxB0 => match etape {
-            // Désactiver RSS et segmentation TSO. Conserver les seuils validés du courtier.
-            0 => (0x15a0, 0xac00_0000, 1 << 31),
-            1 => (0x1590, 0xa0, 1 << 5),
-            // Préambule 7, CRC/padding, vitesse et duplex résolus, RX et TX.
-            // Retirer modes promiscuité, multicast global, broadcast et extraction VLAN.
-            2 => (
-                0x1480,
-                0x0630_fcef,
-                (if mbits == 1000 { 2 } else { 1 }) << 20
-                    | (7 << 10)
-                    | 0xc3
-                    | (u32::from(duplex) << 5),
-            ),
-            3 => (0x1604, u32::MAX, 0x19000),
-            _ => return Ok(None),
-        },
-        Profil::I219Tgp | Profil::I82574L => match etape {
-            0 => (0x5008, 0x8000, 0x8000), // Descripteur RX étendu (hors packet split).
-            1 => (0x0100, u32::MAX, 0x0400_0002), // 2 Kio, retrait FCS, RX unicast.
-            2 => (0x0400, u32::MAX, 0x0004_00fa), // TX, padding et seuils cuivre du profil.
-            3 => (0x00d0, 0x85, 0x85),     // IMS set-only après masquage et lecture ICR.
-            _ => return Ok(None),
-        },
+    let champ = match (p, etape) {
+        (Profil::AlxB0, 0) => (0x15a0, 0xac00_0000, 1 << 31),
+        (Profil::AlxB0, 1) => (0x1590, 0xa0, 1 << 5),
+        (Profil::AlxB0, 2) => {
+            let mut c = preparation_mac(p, lien, 0)?.ok_or(Erreur::Etat)?;
+            c.bits |= 3;
+            return Ok(Some(c));
+        }
+        (Profil::AlxB0, 3) => (0x1604, u32::MAX, 0x19000),
+        (Profil::I219Tgp | Profil::I82574L, 0..=2) => {
+            let mut c = preparation_mac(p, lien, etape)?.ok_or(Erreur::Etat)?;
+            if etape != 0 {
+                c.bits |= 2;
+            }
+            return Ok(Some(c));
+        }
+        (Profil::I219Tgp | Profil::I82574L, 3) => (0x00d0, 0x85, 0x85),
+        _ => return Ok(None),
+    };
+    Ok(Some(ChampsMac {
+        offset: champ.0,
+        masque: champ.1,
+        bits: champ.2,
+    }))
+}
+
+/// Champs de préparation du profil unicast. Aucun démarrage de file, moteur,
+/// DMA, interruption ou sonnette. L'appelant détient seul le droit de dépôt.
+pub fn preparation_mac(
+    p: Profil,
+    lien: super::silicium::Lien,
+    etape: usize,
+) -> Result<Option<ChampsMac>, Erreur> {
+    let super::silicium::Lien::Actif { mbits, duplex } = lien else {
+        return Err(Erreur::Etat);
+    };
+    if !matches!(mbits, 10 | 100 | 1000) || (mbits == 1000 && !duplex) {
+        return Err(Erreur::Etat);
+    }
+    let (offset, masque, bits) = match (p, etape) {
+        (Profil::AlxB0, 0) => (
+            0x1480,
+            0x0630_fcef,
+            (if mbits == 1000 { 2 } else { 1 }) << 20 | (7 << 10) | 0xc0 | (u32::from(duplex) << 5),
+        ),
+        (Profil::I219Tgp | Profil::I82574L, 0) => (0x5008, 0x8000, 0x8000),
+        (Profil::I219Tgp | Profil::I82574L, 1) => (0x0100, u32::MAX, 0x0400_0000),
+        (Profil::I219Tgp | Profil::I82574L, 2) => (0x0400, u32::MAX, 0x0004_00f8),
+        _ => return Ok(None),
     };
     Ok(Some(ChampsMac {
         offset,
@@ -192,10 +216,10 @@ pub fn arret(p: Profil, etape: usize) -> Option<ChampsMac> {
 /// Préparation privée hors ligne. Les adresses restent relatives au BAR.
 /// Aucun résultat de ce module ne permet de mapper, lire ou écrire une page.
 pub mod implantation {
+    use super::super::{phy, silicium::Lien};
     use super::{
         Carte, Ecriture, Profil, arret, bases, moteurs, producteur, registre_irq, registres_station,
     };
-    use crate::{phy, silicium::Lien};
 
     #[derive(Debug, Copy, Clone, PartialEq, Eq)]
     pub enum Decodeur {

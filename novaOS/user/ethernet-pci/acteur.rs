@@ -465,7 +465,7 @@ mod invite_oem {
             w[1] = u8::from(rx);
             w[8..16].copy_from_slice(&config(3).to_le_bytes());
             w[16..24].copy_from_slice(&config(4).to_le_bytes());
-            w[24] = u8::from(op != 5 && op != 8);
+            w[24] = u8::from(!matches!(op, 5 | 6 | 8));
             Self(w)
         }
         fn case(op: u8, rx: bool, rang: u64) -> Self {
@@ -777,7 +777,7 @@ mod invite_oem {
         let mut ancien = Fil::neuf(5, false);
         ancien.0[8] ^= 1;
         exiger(ancien.envoyer() == Err(REVOKED))?;
-        let mut rep = Err(REFUSED);
+        let mut lecture = None;
         let prog = pilote.soumettre_anneaux(b, |mots| {
             let mut w = Fil::neuf(5, false);
             for (j, m) in mots.iter().enumerate() {
@@ -786,16 +786,44 @@ mod invite_oem {
                 w.0[a + 2] = m.bits;
                 w.0[a + 3..a + 7].copy_from_slice(&m.valeur.to_le_bytes());
             }
-            rep = w.envoyer();
-            rep.is_ok()
+            if w.envoyer().is_err() { return false; }
+            let image = core::array::from_fn(|i| {
+                let j=44+i*4;
+                u32::from_le_bytes(w.0[j..j+4].try_into().unwrap())
+            });
+            lecture = Some((w.mot(32),u32::from_le_bytes(w.0[40..44].try_into().unwrap()),
+                ethernet_pci::phy::Instantane(image)));
+            true
         });
-        if cas == 3 {
-            return exiger(prog.is_err() && rep == Err(REVOKED));
-        }
         prog.map_err(|_| REFUSED)?;
-        pilote
-            .lien(b, [0x24; 2], if alx { 0xa800 } else { 0x83 })
-            .map_err(|_| REFUSED)?;
+        let (epoque,id,image)=lecture.ok_or(REFUSED)?;
+        use ethernet_pci::silicium::Lien;
+        let resultat=pilote.sonder_initial(b,id,&image);
+        let (mbits,duplex)=match (resultat,cas) {
+            // Le banc demande une proposition favorable malgré le refus
+            // local : le courtier doit l'écarter depuis sa propre observation.
+            (Err(_),14 | 20) => (1000,true),
+            (Ok(Lien::Actif{mbits:100,duplex:true}),15) => (100,true),
+            (Ok(Lien::Actif{mbits:1000,duplex:true}),16) => (100,true),
+            (Ok(Lien::Actif{mbits,duplex}),_) => (mbits,duplex),
+            _ => return Err(REFUSED),
+        };
+        let proposition=|| {
+            let mut w=Fil::neuf(6,false);
+            w.0[32..40].copy_from_slice(&epoque.to_le_bytes());
+            w.0[40..42].copy_from_slice(&mbits.to_le_bytes());
+            w.0[42]=u8::from(duplex);
+            w.envoyer()
+        };
+        let reponse=proposition();
+        match cas {
+            14..=17 | 20 => return exiger(reponse==Err(REFUSED)),
+            18 => return exiger(reponse==Err(BAD_ADDRESS)),
+            3 | 19 | 21 | 22 => return exiger(reponse==Err(REVOKED)),
+            _ => reponse?,
+        }
+        // Une seule préparation et décision par incarnation.
+        exiger(proposition()==Err(REFUSED))?;
         if cas >= 10 {
             return variables(&mut pilote, b, alx, cas);
         }
