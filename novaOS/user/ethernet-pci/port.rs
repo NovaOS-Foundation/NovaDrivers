@@ -230,6 +230,17 @@ impl Port {
 
     #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
     fn accord_ram(&self) -> Result<(), Erreur> {
+        // Le même ELF exécute aussi le protocole BAIL de Cycle::amorcer_ram.
+        // Seule la liaison NET2 peut porter le filtre et la négociation NET4.
+        // L'absence du filtre sur une telle liaison doit toujours bloquer.
+        if self.bail.boot == *b"LAB-PRIVE-RAM-01"
+            && self.ethertype == 0x88b5
+            && self.reseau_ram.is_none()
+            && self.automatique.is_none()
+            && self.lien == (Lien::Actif { mbits: 1_000, duplex: true })
+        {
+            return Ok(());
+        }
         if self.reseau_ram.is_none()
             || !matches!(self.automatique, Some(Lien::Actif { .. }))
             || self.automatique != Some(self.lien)
@@ -1082,6 +1093,34 @@ mod tests_ram {
                 assert_eq!(port.en_vol_ram(), [1, 1]);
                 assert_eq!(port.retirer(TITRE), Ok(Etat::Quarantaine));
             }
+        }
+    }
+
+    #[cfg(vitesses_ram)]
+    #[test]
+    fn le_temoin_bail_et_la_liaison_net4_sont_distincts() {
+        let b = Binding { boot: *b"LAB-PRIVE-RAM-01", ..TITRE };
+        for (profil, statut) in [(Profil::I219Tgp, 0x83), (Profil::AlxB0, 0xa800)] {
+            let brut = ouvrir(profil, false);
+            let mut temoin = Port::ouvrir(profil, b, brut.carte, A, B, 0x88b5).unwrap();
+            assert!(temoin.reseau_ram(b, |_, _| true).is_err());
+            temoin.soumettre_anneaux(b, |_| true).unwrap();
+            temoin.lien(b, [0x24; 2], statut).unwrap();
+            let mut f = [0; 60];
+            f[..6].copy_from_slice(&B);
+            f[6..12].copy_from_slice(&A);
+            f[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+            assert!(temoin.preter_rx(b).is_ok());
+            assert!(temoin.emettre(b, 0, &f, &mut [0; 60]).is_ok());
+            assert_eq!(temoin.en_vol_ram(), [1, 1]);
+
+            // Même trame et même lien local, mais sans le filtre du lot NET4.
+            let mut nu = Port::ouvrir(profil, TITRE, ouvrir(profil, false).carte, A, B, 0x88b5).unwrap();
+            nu.soumettre_anneaux(TITRE, |_| true).unwrap();
+            nu.lien(TITRE, [0x24; 2], statut).unwrap();
+            assert_eq!(nu.preter_rx(TITRE), Err(Erreur::Etat));
+            assert_eq!(nu.emettre(TITRE, 0, &f, &mut [0; 60]), Err(Erreur::Etat));
+            assert_eq!(nu.en_vol_ram(), [0, 0]);
         }
     }
 

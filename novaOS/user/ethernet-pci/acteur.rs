@@ -1004,15 +1004,16 @@ pub(crate) mod relais {
     ) -> Result<()> {
         use ethernet_pci::{phy, silicium::Lien};
 
-        fn echanger(op: u8, g: u64, mode: Option<Lien>) -> Result<[u8; 128]> {
+        fn commande(port: u8, op: u8, g: u64, mode: Option<Lien>) -> Result<[u8; 128]> {
             let mut w = [0; 128];
             w[0] = op;
+            w[1] = port;
             w[8..16].copy_from_slice(&g.to_le_bytes());
             if let Some(lien) = mode {
                 w[16..25].copy_from_slice(&lien.encoder().ok_or(REFUSED)?);
             }
             appel(&mut w)?;
-            if w[0] != op || w[1..8] != [0; 7] || w[8..16] != g.to_le_bytes()
+            if w[0] != op || w[1] != port || w[2..8] != [0; 6] || w[8..16] != g.to_le_bytes()
                 || w[if op == 6 { 31 } else { 25 }..].iter().any(|&octet| octet != 0)
             {
                 return Err(REFUSED);
@@ -1021,7 +1022,11 @@ pub(crate) mod relais {
         }
 
         let g = config(2);
+        let numero = u8::try_from(b.port).map_err(|_| REFUSED)?;
+        if !matches!(numero, 1 | 2) { return Err(REFUSED); }
+        let echanger = |op, generation, demande| commande(numero, op, generation, demande);
         // Les refus circulent sur le même PORTAL que l'offre retenue.
+        assert_eq!(commande(3 - numero, 6, g, None), Err(REFUSED));
         assert_eq!(echanger(6, g.checked_sub(1).ok_or(REFUSED)?, None), Err(REFUSED));
         assert_eq!(echanger(6, g, None), Err(REFUSED));
         let offre = echanger(6, g, None)?;
