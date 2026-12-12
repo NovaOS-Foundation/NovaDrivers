@@ -32,7 +32,7 @@ pub struct Port {
     #[cfg(net2_ram)]
     reseau_ram: Option<fn(&[u8], bool) -> bool>,
     // None avant accord. Après coupure, Some(Coupe) interdit de reprendre ce bail.
-    #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+    #[cfg(any(oem_auto_ram, all(net2_ram, net4_ram, vitesses_ram)))]
     automatique: Option<Lien>,
     // Le numéro de configuration est propre au lien, jamais au bail.
     #[cfg(renegociation_ram)]
@@ -95,7 +95,7 @@ impl Port {
             ethertype,
             #[cfg(net2_ram)]
             reseau_ram: None,
-            #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+            #[cfg(any(oem_auto_ram, all(net2_ram, net4_ram, vitesses_ram)))]
             automatique: None,
             #[cfg(renegociation_ram)]
             generation_lien: 0,
@@ -387,8 +387,8 @@ impl Port {
     pub fn lien(&mut self, bail: Binding, bmsr: [u16; 2], resolu: u32) -> Result<Lien, Erreur> {
         self.actif(bail)?;
         self.lien = Lien::Coupe;
-        #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
-        if self.reseau_ram.is_some() {
+        #[cfg(any(oem_auto_ram, all(net2_ram, net4_ram, vitesses_ram)))]
+        if self.lien_sous_controle() {
             // Le chemin historique peut signaler une perte, jamais ouvrir
             // ni rétablir un port dont le courtier négocie le mode.
             self.automatique = Some(Lien::Coupe);
@@ -414,7 +414,7 @@ impl Port {
         tampon: &mut [u8],
     ) -> Result<Descripteur, Erreur> {
         self.actif(bail)?;
-        #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+        #[cfg(any(oem_auto_ram, all(net2_ram, net4_ram, vitesses_ram)))]
         self.accord_ram()?;
         if !matches!(self.lien, Lien::Actif { .. }) {
             return Err(Erreur::Etat);
@@ -510,7 +510,7 @@ impl Port {
     }
     pub fn preter_rx(&mut self, bail: Binding) -> Result<Descripteur, Erreur> {
         self.actif(bail)?;
-        #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+        #[cfg(any(oem_auto_ram, all(net2_ram, net4_ram, vitesses_ram)))]
         self.accord_ram()?;
         let index = self.prod_rx as u8;
         let serie = self.prod_rx.checked_add(1).ok_or(Erreur::Etat)?;
@@ -1387,5 +1387,241 @@ mod tests_ram {
         assert_eq!(p.suspendre_ram(TITRE), Err(Erreur::Quarantaine));
         assert_eq!((p.generation_ram(), p.mode_ram()), (u64::MAX, None));
         offres(&mut p, false);
+    }
+}
+
+#[cfg(any(oem_auto_ram, test))]
+impl Port {
+    /// Proposition initiale du pilote OEM privé, sur les anneaux du bail.
+    /// Le courtier garde son original, sa relecture MAC et l'armement.
+    pub fn sonder_automatique(
+        &mut self,
+        bail: Binding,
+        id: u32,
+        lecture: &super::phy::Instantane,
+    ) -> Result<Lien, Erreur> {
+        self.actif(bail)?;
+        if self.prod_tx != 0 || self.prod_rx != 0 || self.lien != Lien::Coupe {
+            return Err(Erreur::Etat);
+        }
+        #[cfg(oem_auto_ram)]
+        if self.automatique.is_some() {
+            return Err(Erreur::Etat);
+        }
+        let lien = self.accepter_sondage(lecture.automatique(self.profil, id))?;
+        #[cfg(oem_auto_ram)]
+        {
+            self.automatique = Some(lien);
+        }
+        Ok(lien)
+    }
+
+    #[cfg(oem_auto_ram)]
+    fn accord_ram(&self) -> Result<(), Erreur> {
+        // Un sondage générique ou un retour apparent du lien ne peut
+        // donner un crédit ni créer un nouveau prêt sur ce bail.
+        if self.automatique != Some(self.lien) || !matches!(self.lien, Lien::Actif { .. }) {
+            return Err(Erreur::Etat);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(oem_auto_ram, all(net2_ram, net4_ram, vitesses_ram)))]
+impl Port {
+    fn lien_sous_controle(&self) -> bool {
+        #[cfg(oem_auto_ram)]
+        {
+            true
+        }
+        #[cfg(not(oem_auto_ram))]
+        {
+            self.reseau_ram.is_some()
+        }
+    }
+}
+
+#[cfg(all(test, oem_auto_ram))]
+mod tests_oem_auto {
+    use super::super::{domaine::{Region, Sens::*}, phy::Instantane, registres::preparation_mac};
+    use super::*;
+
+    const BAIL: Binding = Binding {
+        boot: *b"LAB-PRIVE-RAM-01",
+        port: 71,
+        owner: 91,
+        incarnation: 7,
+        channel: 4,
+        epoch: 5,
+    };
+    const PROFILS: [(Profil, u32); 2] =
+        [(Profil::I219Tgp, 0x1234_a5bc), (Profil::AlxB0, 0x3456_789b)];
+
+    fn ouvrir(p: Profil) -> Port {
+        let alx = p == Profil::AlxB0;
+        let sens = if alx { Lire } else { DescripteurMixte };
+        let region = |base, pages, sens| Region { base, pages, sens };
+        let carte = Carte {
+            tx: region(4096, 1, sens),
+            rx: region(8192, 1, sens),
+            retours: alx.then_some(region(12288, 1, Ecrire)),
+            donnees_tx: region(0x100000, 128, Lire),
+            donnees_rx: region(0x200000, 128, Ecrire),
+        };
+        Port::ouvrir(p, BAIL, carte, [2; 6], [4; 6], 0x0800).unwrap()
+    }
+
+    fn image(id: u32, pair: u32, distant: u32, resolution: u32) -> Instantane {
+        Instantane([
+            id >> 16, id & 0xffff, 0x24, 0x24, 0x1000, 0x1e1, pair, 0x200,
+            distant, resolution, id >> 16, id & 0xffff, 0x24,
+        ])
+    }
+
+    #[test]
+    fn choix_cuivre_et_champs_mac_sans_activation() {
+        for (profil, id) in PROFILS {
+            for (pair, distant, tgp, alx, mbits, mac_alx) in [
+                (0x4041, 0, 0x03, 0x2800, 10, 0x0010_1ce0),
+                (0x4141, 0, 0x43, 0x6800, 100, 0x0010_1ce0),
+                (0x4141, 0x3800, 0x83, 0xa800, 1_000, 0x0020_1ce0),
+            ] {
+                let attendu = Lien::Actif { mbits, duplex: true };
+                let alx_b0 = profil == Profil::AlxB0;
+                let lecture = image(id, pair, distant, if alx_b0 { alx } else { tgp });
+                let mut p = ouvrir(profil);
+                assert_eq!(p.sonder_automatique(BAIL, id, &lecture), Err(Erreur::Etat));
+                p.soumettre_anneaux(BAIL, |_| true).unwrap();
+                for tiers in [
+                    Binding { owner: 92, ..BAIL },
+                    Binding { incarnation: 6, ..BAIL },
+                    Binding { epoch: 4, ..BAIL },
+                    Binding { boot: [3; 16], ..BAIL },
+                ] {
+                    assert_eq!(p.sonder_automatique(tiers, id, &lecture), Err(Erreur::Liaison));
+                    assert_eq!(p.lien, Lien::Coupe);
+                }
+                assert_eq!(p.sonder_automatique(BAIL, id, &lecture), Ok(attendu));
+                assert_eq!(p.sonder_automatique(BAIL, id, &lecture), Err(Erreur::Etat));
+                let champs: &[(u16, u32, u32)] = if alx_b0 {
+                    &[(0x1480, 0x0630_fcef, mac_alx)]
+                } else {
+                    &[(0x5008, 0x8000, 0x8000), (0x100, u32::MAX, 0x0400_0000),
+                      (0x400, u32::MAX, 0x0004_00f8)]
+                };
+                for (i, &valeur) in champs.iter().enumerate() {
+                    let c = preparation_mac(profil, p.lien, i).unwrap().unwrap();
+                    assert_eq!((c.offset, c.masque, c.bits), valeur);
+                }
+                assert_eq!(preparation_mac(profil, p.lien, champs.len()), Ok(None));
+                assert_eq!((p.prod_tx, p.prod_rx), (0, 0));
+                assert_eq!(p.retirer(BAIL), Ok(Etat::Retire));
+            }
+        }
+    }
+
+    #[test]
+    fn aucune_substitution_au_mode_resolu() {
+        for (profil, id) in PROFILS {
+            let alx = profil == Profil::AlxB0;
+            for (pair, tgp, pssr, mbits) in [
+                (0x4021, 0x02, 0x0800, 10),
+                (0x4081, 0x42, 0x4800, 100),
+                // 100 half est prioritaire sur 10 full. Pas de repli implicite.
+                (0x40c1, 0x42, 0x4800, 100),
+            ] {
+                let lecture = image(id, pair, 0, if alx { pssr } else { tgp });
+                assert_eq!(lecture.interpreter(profil, id), Some(Lien::Actif { mbits, duplex: false }));
+                assert_eq!(lecture.automatique(profil, id), None);
+            }
+            let cent = if alx { 0x6800 } else { 0x43 };
+            let mut lecture = image(id, 0x4141, 0, cent);
+            lecture.0[2] = 0;
+            assert!(lecture.interpreter(profil, id).is_some());
+            assert_eq!(lecture.automatique(profil, id), None);
+            assert_eq!(lecture.apres_coupure(profil, id), Some(Lien::Actif { mbits: 100, duplex: true }));
+            lecture.0[3] = 0;
+            assert_eq!(lecture.apres_coupure(profil, id), None);
+            lecture.0[3] = 0x24;
+            lecture.0[2] = 0x24;
+            assert_eq!(lecture.apres_coupure(profil, id), None);
+            assert_eq!(image(id, 0x4141, 0x3800, cent).automatique(profil, id), None);
+            let autre = if alx { 0x1234_a5bc } else { 0x3456_789b };
+            assert_eq!(image(autre, 0x4141, 0, cent).automatique(profil, autre), None);
+            assert_eq!(image(id, 0x4141, 0, cent).automatique(Profil::I82574L, id), None);
+        }
+    }
+
+    #[test]
+    fn refus_definitif_sur_observation_incertaine() {
+        for (profil, id) in PROFILS {
+            let alx = profil == Profil::AlxB0;
+            let nominal = image(id, 0x4141, 0, if alx { 0x6800 } else { 0x43 });
+            for (i, valeur) in [
+                (0, 0x123), (1, 0x456), (2, 0), (2, 0x34), (3, 0), (4, 0x1200),
+                (5, 0x141), (6, 0x4001), (6, 0x0141), (6, 0x6141), (6, 0x1_4141),
+                (7, 0), (8, 0x0800), (8, 0x8000),
+                (9, if alx { 0x2800 } else { 3 }),
+                (9, if alx { 0x4800 } else { 0x42 }),
+                (9, if alx { 0x6000 } else { 0x41 }),
+                (9, if alx { 0xe800 } else { 0xc3 }),
+                (10, 0x123), (11, 0x456), (12, 0), (12, u32::MAX),
+            ] {
+                let mut lecture = nominal;
+                lecture.0[i] = valeur;
+                let mut p = ouvrir(profil);
+                p.soumettre_anneaux(BAIL, |_| true).unwrap();
+                assert_eq!(p.sonder_automatique(BAIL, id, &lecture), Err(Erreur::Quarantaine));
+                assert_eq!(p.sonder_automatique(BAIL, id, &nominal), Err(Erreur::Etat));
+                assert_eq!(p.preter_rx(BAIL), Err(Erreur::Etat));
+                assert_eq!(p.retirer(BAIL), Ok(Etat::Quarantaine));
+            }
+        }
+    }
+
+    #[test]
+    fn aucune_dette_avant_accord_ni_reouverture_apres_perte() {
+        for (profil, id) in PROFILS {
+            let cent = if profil == Profil::AlxB0 { 0x6800 } else { 0x43 };
+            let lecture = image(id, 0x4141, 0, cent);
+            let mut trame = [0; 60];
+            trame[..6].fill(4);
+            trame[6..12].fill(2);
+            trame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            let refuse = |p: &mut Port| {
+                let mut tampon = [0xa5; 60];
+                assert_eq!(p.emettre(BAIL, 0, &trame, &mut tampon), Err(Erreur::Etat));
+                assert_eq!(tampon, [0xa5; 60]);
+                assert_eq!(p.preter_rx(BAIL), Err(Erreur::Etat));
+                assert_eq!((p.prod_tx, p.prod_rx), (0, 0));
+            };
+            let mut p = ouvrir(profil);
+            p.soumettre_anneaux(BAIL, |_| true).unwrap();
+            refuse(&mut p);
+            p.sonder_automatique(BAIL, id, &lecture).unwrap();
+            assert_eq!(p.lien(BAIL, [0; 2], 0), Ok(Lien::Coupe));
+            refuse(&mut p);
+            assert_eq!(p.sonder_automatique(BAIL, id, &lecture), Err(Erreur::Etat));
+            assert_eq!(p.lien(BAIL, [0x24; 2], cent), Err(Erreur::Quarantaine));
+            refuse(&mut p);
+            // Une perte ne solde pas les engagements déjà pris.
+            let mut p = ouvrir(profil);
+            p.soumettre_anneaux(BAIL, |_| true).unwrap();
+            p.sonder_automatique(BAIL, id, &lecture).unwrap();
+            let mut tampon = [0xa5; 60];
+            assert_eq!(p.emettre(BAIL, 0, &trame, &mut tampon).unwrap().serie, 1);
+            assert_eq!(tampon, trame);
+            assert_eq!(p.preter_rx(BAIL).unwrap().serie, 1);
+            assert_eq!(p.lien(BAIL, [0; 2], 0), Ok(Lien::Coupe));
+            assert_eq!(p.emettre(BAIL, 1, &trame, &mut tampon), Err(Erreur::Etat));
+            assert_eq!(p.preter_rx(BAIL), Err(Erreur::Etat));
+            assert_eq!((p.prod_tx, p.cons_tx, p.prod_rx, p.cons_rx), (1, 0, 1, 0));
+            assert_eq!(p.retirer(BAIL), Ok(Etat::Quarantaine));
+            // La voie historique ne confère pas l'accord de ce profil privé.
+            let mut p = ouvrir(profil);
+            p.soumettre_anneaux(BAIL, |_| true).unwrap();
+            p.sonder_initial(BAIL, id, &lecture).unwrap();
+            refuse(&mut p);
+        }
     }
 }

@@ -540,8 +540,38 @@ mod invite_oem {
         }
     }
 
-    fn variables(p: &mut Port, b: Binding, alx: bool, cas: u64) -> Result<()> {
-        for (i, n) in [5, 115].into_iter().enumerate() {
+    #[cfg(oem_auto_ram)]
+    fn refus_apres_solde(carte: Carte, profil: Profil, trame: &[u8]) -> Result<()> {
+        use ethernet_pci::{geometrie::TAMPON, silicium::{decrire_rx, decrire_tx}};
+        // Le superviseur change l'état du lien au contrôle du 3e dépôt.
+        // On propose une description valide sans créer de prêt côté pilote.
+        let rang = 3u64;
+        let mut offre = Enveloppe::neuve(1, false, rang);
+        let mut pret = Fil::case(1, true, rang);
+        let delta = u64::from(offre.entete.0[2]).checked_mul(TAMPON as u64).ok_or(REFUSED)?;
+        let tx = carte.donnees_tx.base.checked_add(delta).ok_or(REFUSED)?;
+        let rx = carte.donnees_rx.base.checked_add(delta).ok_or(REFUSED)?;
+        let n = u16::try_from(trame.len()).map_err(|_| REFUSED)?;
+        exiger(n == 157)?;
+        offre.entete.0[3] = 16;
+        offre.entete.0[4..6].copy_from_slice(&n.to_le_bytes());
+        offre.entete.0[32..48].copy_from_slice(&decrire_tx(profil, tx, n));
+        offre.corps[..trame.len()].copy_from_slice(trame);
+        pret.0[3] = if profil == Profil::AlxB0 { 8 } else { 16 };
+        pret.0[32..48].copy_from_slice(&decrire_rx(rx));
+        exiger(offre.envoyer(trame.len()) == Err(REFUSED))?;
+        exiger(offre.envoyer(trame.len()) == Err(REFUSED))?;
+        exiger(pret.envoyer() == Err(REFUSED))?;
+        exiger(Fil::case(2, false, rang).envoyer() == Err(REFUSED))?;
+        exiger(receive_for(config(9), 0).err() == Some(WOULD_BLOCK))
+    }
+
+    fn variables(p: &mut Port, b: Binding, alx: bool, cas: u64,
+                 #[cfg(oem_auto_ram)] carte: Carte) -> Result<()> {
+        let tailles: &[usize] = &[5, 115];
+        #[cfg(oem_auto_ram)]
+        let tailles = if matches!(cas, 24 | 26) { &[5, 115, 115][..] } else { tailles };
+        for (i, n) in tailles.iter().copied().enumerate() {
             let seq = i as u16 + 1;
             let rang = u64::from(seq);
             let donnees = core::array::from_fn::<_,115,_>(|j| (j as u8).wrapping_add(seq as u8));
@@ -551,6 +581,12 @@ mod invite_oem {
             // La longueur IPv4 exclut le bourrage Ethernet déjà fait par NovaNet.
             let utile = 14 + usize::from(u16::from_be_bytes([trame[16], trame[17]]));
             exiger(fil == utile.max(60) && trame[utile..fil].iter().all(|v| *v == 0))?;
+            #[cfg(oem_auto_ram)]
+            if i == 2 {
+                let profil = if alx { Profil::AlxB0 } else { Profil::I219Tgp };
+                refus_apres_solde(carte, profil, &trame[..utile])?;
+                break;
+            }
             let mut charge = [0xcc; ethernet_v1::wire::FRAME];
             let tx = p.emettre(b, 0, &trame[..utile], &mut charge).map_err(|_| REFUSED)?;
             exiger(charge[..fil] == trame[..fil] && charge[fil] == 0xcc)?;
@@ -564,6 +600,7 @@ mod invite_oem {
                 exiger(offre.envoyer(utile) == Err(BAD_ARGUMENT))?;
             }
             offre.entete.0[4..6].copy_from_slice(&(utile as u16).to_le_bytes());
+            #[cfg(not(oem_auto_ram))]
             if i == 1 && matches!(cas, 24 | 26 | 28) {
                 // Refus avant le deuxième engagement. Le même descripteur est
                 // présenté de nouveau après retour du lien à l'état initial.
@@ -640,6 +677,8 @@ mod invite_oem {
                 exiger(Fil::case(4, reception, rang).envoyer() == Err(REFUSED))?;
             }
         }
+        #[cfg(oem_auto_ram)]
+        exiger(p.retirer(b) == Ok(ethernet_pci::port::Etat::Retire))?;
         let retrait = Fil::neuf(8, false).envoyer();
         exiger(retrait == if cas == 29 { Err(REFUSED) } else { Ok(()) })?;
         exiger(Fil::neuf(8, false).envoyer() == Err(REVOKED))
@@ -832,7 +871,19 @@ mod invite_oem {
         prog.map_err(|_| REFUSED)?;
         let (epoque,id,image)=lecture.ok_or(REFUSED)?;
         use ethernet_pci::silicium::Lien;
+        #[cfg(oem_auto_ram)]
+        let (mbits, duplex) = match pilote.sonder_automatique(b, id, &image) {
+            Ok(lien @ Lien::Actif { duplex, .. }) => (lien.vers_etroit().ok_or(REFUSED)?, duplex),
+            // Aucun accord : le courtier doit refuser le signal d'absence
+            // sur sa propre observation avant tout dépôt de configuration.
+            Err(_) if cas == 20 => (0u16, false),
+            _ => return Err(REFUSED),
+        };
+        #[cfg(oem_auto_ram)]
+        let epoque = if cas == 16 { epoque.checked_sub(1).ok_or(REFUSED)? } else { epoque };
+        #[cfg(not(oem_auto_ram))]
         let resultat=pilote.sonder_initial(b,id,&image);
+        #[cfg(not(oem_auto_ram))]
         let (mbits,duplex)=match (resultat,cas) {
             // Le banc demande une proposition favorable malgré le refus
             // local : le courtier doit l'écarter depuis sa propre observation.
@@ -842,6 +893,7 @@ mod invite_oem {
             (Ok(Lien::Actif{mbits,duplex}),_) => (mbits,duplex),
             _ => return Err(REFUSED),
         };
+        #[cfg(not(oem_auto_ram))]
         let mbits = Lien::Actif { mbits, duplex }.vers_etroit().ok_or(REFUSED)?;
         let proposition=|| {
             let mut w=Fil::neuf(6,false);
@@ -860,7 +912,7 @@ mod invite_oem {
         // Une seule préparation et décision par incarnation.
         exiger(proposition()==Err(REFUSED))?;
         if cas >= 10 {
-            return variables(&mut pilote, b, alx, cas);
+            return variables(&mut pilote, b, alx, cas, #[cfg(oem_auto_ram)] carte);
         }
         if cas >= 4 {
             return prolonge(&mut pilote, b, alx, cas);
