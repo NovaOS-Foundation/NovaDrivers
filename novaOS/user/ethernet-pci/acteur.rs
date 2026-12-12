@@ -701,6 +701,11 @@ mod invite_oem {
             exiger(tx == emis && rx == recus)?;
         }
         let (tx, rx) = (emis, recus);
+        // Le port doit avoir réellement livré le RX. Même si TX est vierge,
+        // le noyau demande séparément l'historique du contrôleur au retrait.
+        #[cfg(oem_observe_ram)]
+        exiger(rx != 0 && p.en_vol_ram() == [0,0])?;
+        #[cfg(not(oem_observe_ram))]
         exiger(tx != 0 && p.en_vol_ram() == [0,0])?;
         if config(8) == 24 {
             refus_apres_solde(carte, profil, &dernier[..n], tx, rx)?;
