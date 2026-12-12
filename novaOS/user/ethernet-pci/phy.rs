@@ -1,7 +1,111 @@
 // SPDX-License-Identifier: MIT
-//! Propositions Clause 22 pour la page standard. Seul le courtier propriétaire
-//! peut les exécuter. Son propre filtre vérifie l'offset, l'opération et la valeur.
-use super::{registres, selection::Profil, silicium::Erreur};
+//! Sélection du mode commun et propositions Clause 22 pour la page standard.
+//! Seul le courtier propriétaire peut exécuter ces commandes après vérification
+//! de l'offset, de l'opération et de la valeur.
+use super::{
+    registres,
+    selection::Profil,
+    silicium::{Erreur, Lien},
+};
+
+// Annonces logiques en duplex intégral, bit de poids faible en premier.
+// Le mot de 16 bits appartient au dialogue privé. Une extension des modes
+// demande une attribution explicite, jamais une vitesse de remplacement.
+const MODES: [u64; 7] = [10, 100, 1_000, 2_500, 5_000, 10_000, 100_000];
+pub const CUIVRE: u16 = 0b111;
+pub const MULTIDEBIT: u16 = (1 << MODES.len()) - 1;
+
+/// Les capacités viennent du profil admis. Le format d'anneau ne déclare
+/// aucune aptitude à négocier les vitesses d'un autre support.
+pub fn meilleur(port: u16, support: u16, pair: u16) -> Option<Lien> {
+    if (port | support | pair) & !MULTIDEBIT != 0 {
+        return None;
+    }
+    let commun = port & support & pair;
+    // Choisir par vitesse. Les futurs bits ne doivent pas renuméroter
+    // ceux du protocole pour ajouter un mode intermédiaire.
+    let mbits = MODES
+        .into_iter()
+        .enumerate()
+        .filter_map(|(bit, vitesse)| (commun & (1 << bit) != 0).then_some(vitesse))
+        .max()?;
+    Some(Lien::Actif { mbits, duplex: true })
+}
+
+/// Proposition non activante du dialogue privé. Sa validité temporelle et
+/// son rattachement au bail sont contrôlés indépendamment par le courtier.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Configuration {
+    annonces: [u16; 3],
+    mode: Lien,
+}
+
+pub fn preparer(port: u16, support: u16, pair: u16, resolu: Lien) -> Option<Configuration> {
+    let mode = meilleur(port, support, pair)?;
+    (mode == resolu).then_some(Configuration {
+        annonces: [port, support, pair],
+        mode,
+    })
+}
+
+impl Configuration {
+    pub fn lien(&self) -> Lien {
+        self.mode
+    }
+
+    /// Une variation même sans changement de vitesse invalide la préparation.
+    /// La relecture de configuration est distincte du résultat de négociation.
+    pub fn confirmer(
+        &self,
+        port: u16,
+        support: u16,
+        pair: u16,
+        resolu: Lien,
+        relu: Lien,
+    ) -> Option<Lien> {
+        (self.annonces == [port, support, pair] && self.mode == resolu && self.mode == relu)
+            .then_some(self.mode)
+    }
+}
+
+fn accord_cuivre(local: u16, pair: u16, gb: u16, distant: u16) -> Option<Lien> {
+    // Les annonces 10/100 en duplex intégral occupent les bits 6 et 8.
+    // Les deux annonces gigabit sont dans des registres différents.
+    let modes = |a: u16, gigabit: bool| {
+        ((a >> 6) & 1) | ((a >> 7) & 2) | (u16::from(gigabit) << 2)
+    };
+    let plein = meilleur(
+        modes(local, gb & 0x200 != 0),
+        CUIVRE,
+        modes(pair, distant & 0x800 != 0),
+    );
+    // Conserver les priorités et les refus propres à la Clause 22.
+    if matches!(plein, Some(Lien::Actif { mbits: 1_000, .. })) {
+        return plein.filter(|_| distant & 0x3000 == 0x3000);
+    }
+    if gb & 0x100 != 0 && distant & 0x400 != 0 {
+        return None; // 1000 half non pris en charge.
+    }
+    if matches!(plein, Some(Lien::Actif { mbits: 100, .. })) {
+        return plein;
+    }
+    let commun = local & pair;
+    if commun & 0x200 != 0 {
+        return None; // T4.
+    }
+    if commun & 0x80 != 0 {
+        return Some(Lien::Actif {
+            mbits: 100,
+            duplex: false,
+        });
+    }
+    plein.or_else(|| {
+        (commun & 0x20 != 0).then_some(Lien::Actif {
+            mbits: 10,
+            duplex: false,
+        })
+    })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LectureAnnonce {
@@ -130,7 +234,7 @@ pub(crate) fn cause_lien_alx(c: &mut impl Canal, id: u32) -> Option<()> {
 /// garde du courtier. Aucune relance ni écriture de registre. Rejeter une
 /// résolution MAC/PHY sans mode commun correspondant ou interrompue en cours
 /// de lecture. L'échantillon ne garantit pas la persistance du lien.
-pub(crate) fn negocie(p: Profil, c: &mut impl Canal, id: u32) -> Option<super::silicium::Lien> {
+pub(crate) fn negocie(p: Profil, c: &mut impl Canal, id: u32) -> Option<Lien> {
     struct CanalVerifie<'a, C>(Profil, &'a mut C);
     impl<C: Canal> Mots for CanalVerifie<'_, C> {
         fn lire(&mut self, r: u8) -> Option<u16> {
@@ -159,7 +263,7 @@ pub struct Instantane(pub [u32; 13]);
 
 impl Instantane {
     /// Ordre du dialogue de famille. La place 9 contient STATUS pour TGP.
-    pub fn interpreter(&self, p: Profil, id: u32) -> Option<super::silicium::Lien> {
+    pub fn interpreter(&self, p: Profil, id: u32) -> Option<Lien> {
         struct Lecteur<'a>(&'a Instantane, usize);
         impl Mots for Lecteur<'_> {
             fn lire(&mut self, r: u8) -> Option<u16> {
@@ -181,8 +285,7 @@ impl Instantane {
     }
 }
 
-fn interpreter(p: Profil, c: &mut impl Mots, id: u32) -> Option<super::silicium::Lien> {
-    use super::silicium::Lien;
+fn interpreter(p: Profil, c: &mut impl Mots, id: u32) -> Option<Lien> {
     if c.identite()? != id {
         return None;
     }
@@ -207,29 +310,7 @@ fn interpreter(p: Profil, c: &mut impl Mots, id: u32) -> Option<super::silicium:
     {
         return None;
     }
-    let commun = local & pair;
-    let (mbits, duplex) = if gb & 0x200 != 0 && distant & 0x800 != 0 {
-        if distant & 0x3000 != 0x3000 {
-            return None;
-        }
-        (1000, true)
-    } else if gb & 0x100 != 0 && distant & 0x400 != 0 {
-        return None; // 1000 half non pris en charge.
-    } else if commun & 0x100 != 0 {
-        (100, true)
-    } else if commun & 0x200 != 0 {
-        return None;
-    }
-    // T4
-    else if commun & 0x80 != 0 {
-        (100, false)
-    } else if commun & 0x40 != 0 {
-        (10, true)
-    } else if commun & 0x20 != 0 {
-        (10, false)
-    } else {
-        return None;
-    };
+    let attendu = accord_cuivre(local, pair, gb, distant)?;
     let resolu = match p {
         Profil::AlxB0 => u32::from(c.lire(17)?),
         Profil::I219Tgp => c.statut_mac()?,
@@ -238,8 +319,102 @@ fn interpreter(p: Profil, c: &mut impl Mots, id: u32) -> Option<super::silicium:
     let lien = super::silicium::lien(p, b, resolu).ok()?;
     // Une seule lecture finale pour conserver la coupure mémorisée pendant
     // le dialogue. Une seconde lecture pourrait l'effacer.
-    if lien != (Lien::Actif { mbits, duplex }) || c.identite()? != id || c.lire(1)? & 0x34 != 0x24 {
+    if lien != attendu || c.identite()? != id || c.lire(1)? & 0x34 != 0x24 {
         return None;
     }
     Some(lien)
+}
+
+#[cfg(test)]
+mod tests_negociation {
+    use super::*;
+
+    fn plein(mbits: u64) -> Lien {
+        Lien::Actif { mbits, duplex: true }
+    }
+
+    #[test]
+    fn intersection_des_trois_annonces_et_refus_des_bits_inconnus() {
+        let vitesses = [
+            (64, 100_000), (32, 10_000), (16, 5_000), (8, 2_500),
+            (4, 1_000), (2, 100), (1, 10),
+        ];
+        for port in 0..=127 {
+            for support in 0..=127 {
+                for pair in 0..=127 {
+                    let attendu = vitesses.iter().find_map(|&(bit, debit)| {
+                        (port & bit != 0 && support & bit != 0 && pair & bit != 0)
+                            .then_some(plein(debit))
+                    });
+                    assert_eq!(meilleur(port, support, pair), attendu);
+                }
+            }
+        }
+        for i in 7..16 {
+            let invalide = 1 << i | 7;
+            assert_eq!(meilleur(invalide, 7, 7), None);
+            assert_eq!(meilleur(7, invalide, 7), None);
+            assert_eq!(meilleur(7, 7, invalide), None);
+        }
+    }
+
+    #[test]
+    fn proposition_et_relecture_sans_substitution() {
+        let m = plein(1_000);
+        let plan = preparer(127, 7, 127, m).unwrap();
+        assert_eq!(plan.lien(), m);
+        assert_eq!(plan.confirmer(127, 7, 127, m, m), Some(m));
+        // La meilleure vitesse reste la même dans les trois cas.
+        assert_eq!(plan.confirmer(7, 7, 127, m, m), None);
+        assert_eq!(plan.confirmer(127, 6, 127, m, m), None);
+        assert_eq!(plan.confirmer(127, 7, 7, m, m), None);
+        for autre in [
+            Lien::Coupe,
+            Lien::Negociation,
+            Lien::Actif { mbits: 1_000, duplex: false },
+            plein(0), plein(100), plein(2_500), plein(25_000),
+        ] {
+            assert!(preparer(127, 7, 127, autre).is_none());
+            assert_eq!(plan.confirmer(127, 7, 127, autre, m), None);
+            assert_eq!(plan.confirmer(127, 7, 127, m, autre), None);
+        }
+        assert!(preparer(7, 7, 8, plein(2_500)).is_none());
+    }
+
+    #[test]
+    fn priorites_cuivre_et_resolutions_par_famille() {
+        for p in [Profil::I219Tgp, Profil::AlxB0] {
+            for (annonce, gigabit, tgp, alx, mbits, duplex) in [
+                (0x1e0, 0x3800, 0x83, 0xa800, 1_000, true),
+                (0x1e0, 0, 0x43, 0x6800, 100, true),
+                (0xe0, 0, 0x42, 0x4800, 100, false),
+                (0x60, 0, 0x03, 0x2800, 10, true),
+                (0x20, 0, 0x02, 0x0800, 10, false),
+            ] {
+                let resolu = if p == Profil::I219Tgp { tgp } else { alx };
+                let mut lecture = Instantane([
+                    0x1234, 0x5670, 0, 0x24, 0x1000, 0x1e1, 0x4001 | annonce,
+                    0x200, gigabit, resolu, 0x1234, 0x5670, 0x24,
+                ]);
+                let id = 0x12345670;
+                let mode = Lien::Actif { mbits, duplex };
+                assert_eq!(lecture.interpreter(p, id), Some(mode));
+                assert!(registres::preparation_mac(p, mode, 0).unwrap().is_some());
+                lecture.0[9] = if p == Profil::I219Tgp { 0x82 } else { 0x8800 };
+                assert_eq!(lecture.interpreter(p, id), None);
+                lecture.0[9] = resolu;
+                lecture.0[12] = 0;
+                assert_eq!(lecture.interpreter(p, id), None);
+            }
+        }
+        assert_eq!(accord_cuivre(0x100, 0x100, 0x200, 0x800), None);
+        assert_eq!(accord_cuivre(0x100, 0x100, 0x100, 0x400), None);
+        assert_eq!(accord_cuivre(0x280, 0x280, 0, 0), None);
+        for p in [Profil::I219Tgp, Profil::AlxB0, Profil::I82574L] {
+            for mbits in [2_500, 5_000, 10_000, 100_000] {
+                assert!(registres::preparation_mac(p, plein(mbits), 0).is_err());
+                assert!(registres::moteurs(p, plein(mbits), 0).is_err());
+            }
+        }
+    }
 }
