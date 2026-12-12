@@ -31,6 +31,9 @@ pub struct Descripteur {
 pub struct Port {
     #[cfg(net2_ram)]
     reseau_ram: Option<fn(&[u8], bool) -> bool>,
+    // None avant accord. Après coupure, Some(Coupe) interdit de reprendre ce bail.
+    #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+    automatique: Option<Lien>,
     profil: Profil,
     configuration: usize,
     bail: Binding,
@@ -87,6 +90,8 @@ impl Port {
             ethertype,
             #[cfg(net2_ram)]
             reseau_ram: None,
+            #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+            automatique: None,
             configuration: 0,
             etat: Etat::Preparation,
             lien: Lien::Coupe,
@@ -191,6 +196,49 @@ impl Port {
         Ok(())
     }
 
+    /// Le profil de débit du banc est distinct du format de ses anneaux.
+    /// La remise du plan et la lecture de configuration doivent précéder
+    /// les deux sens du premier échange, y compris le prêt RX.
+    #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+    pub fn lier_ram_auto(
+        &mut self,
+        b: Binding,
+        config: &super::phy::Configuration,
+        port: u16,
+        support: u16,
+        pair: u16,
+        resolu: Lien,
+        relu: Lien,
+    ) -> Result<Lien, Erreur> {
+        self.actif(b)?;
+        if self.reseau_ram.is_none()
+            || self.configuration != 10
+            || self.automatique.is_some()
+            || self.lien != Lien::Coupe
+            || self.prod_tx != 0
+            || self.prod_rx != 0
+        {
+            return Err(Erreur::Etat);
+        }
+        let Some(mode) = config.confirmer(port, support, pair, resolu, relu) else {
+            return self.incertain();
+        };
+        self.automatique = Some(mode);
+        self.lien = mode;
+        Ok(mode)
+    }
+
+    #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+    fn accord_ram(&self) -> Result<(), Erreur> {
+        if self.reseau_ram.is_none()
+            || !matches!(self.automatique, Some(Lien::Actif { .. }))
+            || self.automatique != Some(self.lien)
+        {
+            return Err(Erreur::Etat);
+        }
+        Ok(())
+    }
+
     /// Compteurs des prêts encore imputés, y compris en quarantaine.
     #[cfg(net2_ram)]
     pub fn en_vol_ram(&self) -> [u64; 2] {
@@ -239,6 +287,10 @@ impl Port {
 
     fn accepter_sondage(&mut self, resultat: Option<Lien>) -> Result<Lien, Erreur> {
         self.lien = Lien::Coupe;
+        #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+        if self.reseau_ram.is_some() {
+            return self.incertain();
+        }
         let Some(lien) = resultat else {
             return self.incertain();
         };
@@ -249,6 +301,16 @@ impl Port {
     pub fn lien(&mut self, bail: Binding, bmsr: [u16; 2], resolu: u32) -> Result<Lien, Erreur> {
         self.actif(bail)?;
         self.lien = Lien::Coupe;
+        #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+        if self.reseau_ram.is_some() {
+            // Le chemin historique peut signaler une perte, jamais ouvrir
+            // ni rétablir un port dont le courtier négocie le mode.
+            self.automatique = Some(Lien::Coupe);
+            return match silicium::lien(self.profil, bmsr, resolu) {
+                Ok(Lien::Coupe) => Ok(Lien::Coupe),
+                _ => self.incertain(),
+            };
+        }
         self.lien = match silicium::lien(self.profil, bmsr, resolu) {
             // Les prêts restent en compte. Un nouvel échantillon favorable
             // ne peut pas rouvrir ce bail après une faute distante.
@@ -266,6 +328,8 @@ impl Port {
         tampon: &mut [u8],
     ) -> Result<Descripteur, Erreur> {
         self.actif(bail)?;
+        #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+        self.accord_ram()?;
         if !matches!(self.lien, Lien::Actif { .. }) {
             return Err(Erreur::Etat);
         }
@@ -360,6 +424,8 @@ impl Port {
     }
     pub fn preter_rx(&mut self, bail: Binding) -> Result<Descripteur, Erreur> {
         self.actif(bail)?;
+        #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
+        self.accord_ram()?;
         let index = self.prod_rx as u8;
         let serie = self.prod_rx.checked_add(1).ok_or(Erreur::Etat)?;
         if self.prod_rx - self.cons_rx == u64::from(u8::MAX) {
@@ -917,6 +983,141 @@ pub mod remise_ram {
                 return Ok(None);
             }
             Ok(self.sceller(b))
+        }
+    }
+}
+
+#[cfg(all(test, net2_ram, net4_ram))]
+mod tests_ram {
+    use super::*;
+    use super::super::domaine::{Region, Sens::*};
+
+    const TITRE: Binding = Binding {
+        boot: *b"NET2-ISOLATION01",
+        port: 1,
+        owner: 32,
+        incarnation: 1,
+        channel: 7,
+        epoch: 1,
+    };
+    const A: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+    const B: [u8; 6] = [2, 0x4e, 0x56, 0, 0, 1];
+
+    fn ouvrir(p: Profil, filtre: bool) -> Port {
+        let alx = p == Profil::AlxB0;
+        let sens = if alx { Lire } else { DescripteurMixte };
+        let region = |base, pages, sens| Region { base, pages, sens };
+        let carte = Carte {
+            tx: region(4096, 1, sens),
+            rx: region(8192, 1, sens),
+            retours: alx.then_some(region(12288, 1, Ecrire)),
+            donnees_tx: region(0x100000, 128, Lire),
+            donnees_rx: region(0x200000, 128, Ecrire),
+        };
+        let mut port = Port::ouvrir(p, TITRE, carte, A, B, 0x0800).unwrap();
+        if filtre {
+            port.reseau_ram(TITRE, |f, tx| tx && f[12..14] == [8, 0]).unwrap();
+        }
+        port
+    }
+
+    fn offres(port: &mut Port, admis: bool) {
+        let mut f = [0; 60];
+        f[..6].copy_from_slice(&B);
+        f[6..12].copy_from_slice(&A);
+        f[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let mut tampon = [0xa5; 60];
+        let coupon = u8::from(port.prod_tx != 0);
+        assert_eq!(port.emettre(TITRE, coupon, &f, &mut tampon).is_ok(), admis);
+        assert_eq!(tampon, if admis { f } else { [0xa5; 60] });
+        assert_eq!(port.preter_rx(TITRE).is_ok(), admis);
+    }
+
+    #[cfg(not(vitesses_ram))]
+    #[test]
+    fn temoin_net4_fixe() {
+        for (p, statut) in [(Profil::I219Tgp, 0x83), (Profil::AlxB0, 0xa800)] {
+            let mut port = ouvrir(p, true);
+            port.soumettre_anneaux(TITRE, |_| true).unwrap();
+            assert_eq!(
+                port.lien(TITRE, [0x24; 2], statut),
+                Ok(Lien::Actif { mbits: 1_000, duplex: true })
+            );
+            offres(&mut port, true);
+            assert_eq!(port.en_vol_ram(), [1, 1]);
+        }
+    }
+
+    #[cfg(vitesses_ram)]
+    #[test]
+    fn plan_puis_confirmation_unique_puis_coupure_sans_oubli_des_prets() {
+        for p in [Profil::I219Tgp, Profil::AlxB0] {
+            for (pair, mbits) in [
+                (1, 10), (3, 100), (7, 1_000), (15, 2_500), (31, 5_000),
+                (63, 10_000), (127, 100_000),
+            ] {
+                let mode = Lien::Actif { mbits, duplex: true };
+                let plan = super::super::phy::preparer(127, 127, pair, mode).unwrap();
+                let lier = |port: &mut Port, b| {
+                    port.lier_ram_auto(b, &plan, 127, 127, pair, mode, mode)
+                };
+                let mut port = ouvrir(p, true);
+                assert_eq!(lier(&mut port, TITRE), Err(Erreur::Etat));
+                port.soumettre_anneaux(TITRE, |_| true).unwrap();
+                for autre in [
+                    Binding { incarnation: 2, ..TITRE },
+                    Binding { epoch: 2, ..TITRE },
+                    Binding { owner: 33, ..TITRE },
+                ] {
+                    assert_eq!(lier(&mut port, autre), Err(Erreur::Liaison));
+                }
+                offres(&mut port, false);
+                assert_eq!(port.en_vol_ram(), [0, 0]);
+                assert_eq!(lier(&mut port, TITRE), Ok(mode));
+                assert_eq!(lier(&mut port, TITRE), Err(Erreur::Etat));
+                offres(&mut port, true);
+                assert_eq!(port.lien(TITRE, [0, 0], 0), Ok(Lien::Coupe));
+                assert_eq!(lier(&mut port, TITRE), Err(Erreur::Etat));
+                offres(&mut port, false);
+                assert_eq!(port.en_vol_ram(), [1, 1]);
+                assert_eq!(port.retirer(TITRE), Ok(Etat::Quarantaine));
+            }
+        }
+    }
+
+    #[cfg(vitesses_ram)]
+    #[test]
+    fn aucun_pret_sans_filtre_sans_plan_ou_apres_rupture() {
+        let mode = Lien::Actif { mbits: 100, duplex: true };
+        let plan = super::super::phy::preparer(7, 7, 3, mode).unwrap();
+        let lier = |port: &mut Port, relu| {
+            port.lier_ram_auto(TITRE, &plan, 7, 7, 3, mode, relu)
+        };
+        for (p, statut) in [(Profil::I219Tgp, 0x43), (Profil::AlxB0, 0x6800)] {
+            let mut brut = ouvrir(p, false);
+            brut.soumettre_anneaux(TITRE, |_| true).unwrap();
+            assert_eq!(lier(&mut brut, mode), Err(Erreur::Etat));
+            offres(&mut brut, false);
+            let mut rejet = ouvrir(p, true);
+            assert!(rejet.soumettre_anneaux(TITRE, |_| false).is_err());
+            assert!(lier(&mut rejet, mode).is_err());
+            offres(&mut rejet, false);
+
+            for cas in 0..3 {
+                let mut port = ouvrir(p, true);
+                port.soumettre_anneaux(TITRE, |_| true).unwrap();
+                match cas {
+                    0 => assert_eq!(lier(&mut port, Lien::Coupe), Err(Erreur::Quarantaine)),
+                    1 => assert!(port.lien(TITRE, [0x24; 2], statut).is_err()),
+                    _ => {
+                        assert_eq!(lier(&mut port, mode), Ok(mode));
+                        assert_eq!(port.lien(TITRE, [0, 0], 0), Ok(Lien::Coupe));
+                    }
+                }
+                assert!(lier(&mut port, mode).is_err());
+                offres(&mut port, false);
+                assert_eq!(port.en_vol_ram(), [0, 0]);
+            }
         }
     }
 }

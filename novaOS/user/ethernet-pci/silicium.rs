@@ -19,7 +19,59 @@ pub enum Erreur {
 pub enum Lien {
     Coupe,
     Negociation,
-    Actif { mbits: u16, duplex: bool },
+    /// Mbit/s décimaux. Le duplex reste distinct de la vitesse.
+    Actif { mbits: u64, duplex: bool },
+}
+
+impl Lien {
+    // Ces conversions contrôlent la représentation. Seules les capacités et
+    // les observations du profil peuvent autoriser un mode ou son activation.
+    fn champs(self) -> Option<(u64, bool)> {
+        let Self::Actif { mbits, duplex } = self else {
+            return None;
+        };
+        (mbits != 0 && mbits <= u64::MAX / 1_000_000).then_some((mbits, duplex))
+    }
+
+    /// Unité du message LINK existant du service Ethernet.
+    pub fn vers_bps(self) -> Option<u64> {
+        self.champs()?.0.checked_mul(1_000_000)
+    }
+
+    /// Réponse privée OUVRIR. Le bit faible indique le duplex intégral.
+    /// Zéro reste réservé aux adaptateurs sans échantillon de lien.
+    pub fn vers_ouverture(self) -> Option<u64> {
+        let (mbits, duplex) = self.champs()?;
+        mbits.checked_mul(2)?.checked_add(u64::from(duplex))
+    }
+
+    /// Ancienne proposition OEM et vitesse de PortStatus.
+    pub fn vers_etroit(self) -> Option<u16> {
+        u16::try_from(self.champs()?.0).ok()
+    }
+
+    /// Mode privé étendu, choisi par le profil. Vitesse en Mbit/s sur huit
+    /// octets (poids faible d'abord), puis duplex (0 ou 1). La limite vient
+    /// de la conversion exacte en bit/s sur 64 bits pour LINK.
+    pub fn encoder(self) -> Option<[u8; 9]> {
+        let (mbits, duplex) = self.champs()?;
+        let mut octets = [0; 9];
+        octets[..8].copy_from_slice(&mbits.to_le_bytes());
+        octets[8] = u8::from(duplex);
+        Some(octets)
+    }
+
+    pub fn decoder(octets: [u8; 9]) -> Option<Self> {
+        let duplex = match octets[8] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let mbits = u64::from_le_bytes(octets[..8].try_into().ok()?);
+        let mode = Self::Actif { mbits, duplex };
+        mode.champs()?;
+        Some(mode)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

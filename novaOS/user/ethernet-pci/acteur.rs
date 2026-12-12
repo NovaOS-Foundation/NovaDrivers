@@ -840,6 +840,7 @@ mod invite_oem {
             (Ok(Lien::Actif{mbits,duplex}),_) => (mbits,duplex),
             _ => return Err(REFUSED),
         };
+        let mbits = Lien::Actif { mbits, duplex }.vers_etroit().ok_or(REFUSED)?;
         let proposition=|| {
             let mut w=Fil::neuf(6,false);
             w.0[32..40].copy_from_slice(&epoque.to_le_bytes());
@@ -993,6 +994,58 @@ pub(crate) mod relais {
             assert_eq!(resultat, Err(REFUSED));
         }
         resultat.is_ok() && w == demande
+    }
+    // Liaison privée du pilote NET4 multidébit. Les octets 16..25 ne
+    // recouvrent pas la série d'un fragment : les opérations sont distinctes.
+    #[cfg(vitesses_ram)]
+    pub fn negocier(
+        p: &mut ethernet_pci::port::Port,
+        b: ethernet_v1::Binding,
+    ) -> Result<()> {
+        use ethernet_pci::{phy, silicium::Lien};
+
+        fn echanger(op: u8, g: u64, mode: Option<Lien>) -> Result<[u8; 128]> {
+            let mut w = [0; 128];
+            w[0] = op;
+            w[8..16].copy_from_slice(&g.to_le_bytes());
+            if let Some(lien) = mode {
+                w[16..25].copy_from_slice(&lien.encoder().ok_or(REFUSED)?);
+            }
+            appel(&mut w)?;
+            if w[0] != op || w[1..8] != [0; 7] || w[8..16] != g.to_le_bytes()
+                || w[if op == 6 { 31 } else { 25 }..].iter().any(|&octet| octet != 0)
+            {
+                return Err(REFUSED);
+            }
+            Ok(w)
+        }
+
+        let g = config(2);
+        // Les refus circulent sur le même PORTAL que l'offre retenue.
+        assert_eq!(echanger(6, g.checked_sub(1).ok_or(REFUSED)?, None), Err(REFUSED));
+        assert_eq!(echanger(6, g, None), Err(REFUSED));
+        let offre = echanger(6, g, None)?;
+        let port = u16::from_le_bytes([offre[16], offre[17]]);
+        let support = u16::from_le_bytes([offre[18], offre[19]]);
+        let pair = u16::from_le_bytes([offre[20], offre[21]]);
+        let resolu = Lien::decoder(offre[22..31].try_into().unwrap()).ok_or(REFUSED)?;
+        let preparation = phy::preparer(port, support, pair, resolu).ok_or(REFUSED)?;
+        let mode = preparation.lien();
+        let Lien::Actif { mbits, duplex } = mode else { return Err(REFUSED) };
+        let faux = Lien::Actif { mbits, duplex: !duplex };
+        assert_eq!(echanger(7, g, Some(faux)), Err(REFUSED));
+        let configuration = echanger(7, g, Some(mode))?;
+        let relu = Lien::decoder(configuration[16..25].try_into().unwrap()).ok_or(REFUSED)?;
+        let controle = p.lier_ram_auto(b, &preparation, port, support, pair, resolu, relu)
+            .map_err(|_| REFUSED)?;
+        assert_eq!(echanger(8, g, Some(faux)), Err(REFUSED));
+        let accord = echanger(8, g, Some(controle))?;
+        if Lien::decoder(accord[16..25].try_into().unwrap()) != Some(controle) {
+            return Err(REFUSED);
+        }
+        assert_eq!(echanger(8, g, Some(controle)), Err(REFUSED));
+        echanger(9, g, Some(controle))?;
+        Ok(())
     }
     pub fn ancien() -> Result<()> {
         let mut w = [0; 128];

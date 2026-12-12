@@ -64,12 +64,10 @@ pub(super) fn executer() -> Result<()> {
         u32::from_le_bytes(m.0[12..16].try_into().unwrap()),
     )
     .map_err(|_| REFUSED)?;
-    let silicium::Lien::Actif { mbits, duplex } = lien else {
-        return Err(REFUSED);
-    };
+    let echantillon = lien.vers_ouverture().ok_or(REFUSED)?;
     if matches!(config(4), 2 | 3) {
         let lien = crate::canal::Canal::new(config(15), config(14), config(14))?;
-        return crate::commun::servir(lien, || Ok(Adaptateur::nouveau(cle, p, mbits, duplex)));
+        return crate::commun::servir(lien, || Ok(Adaptateur::nouveau(cle, p, echantillon)));
     }
     let mut trame = [0u8; 60];
     trame[..6].copy_from_slice(&pair);
@@ -185,17 +183,15 @@ enum Transfert {
 }
 struct Adaptateur {
     tampon: [u8; crate::canal::FRAME],
-    vitesse: u16,
-    duplex: bool,
+    echantillon: u64,
     cle: u64,
     profil: Profil,
     transfert: Transfert,
 }
 impl Adaptateur {
-    fn nouveau(cle: u64, profil: Profil, vitesse: u16, duplex: bool) -> Self {
+    fn nouveau(cle: u64, profil: Profil, echantillon: u64) -> Self {
         Self {
-            vitesse,
-            duplex,
+            echantillon,
             cle,
             profil,
             transfert: Transfert::Libre,
@@ -209,7 +205,7 @@ impl crate::commun::Backend for Adaptateur {
         1
     }
     fn lien_ouverture(&self) -> u64 {
-        u64::from(self.vitesse) << 1 | u64::from(self.duplex)
+        self.echantillon
     }
     fn preparer(&mut self, coupon: usize, frame: &[u8]) -> Result<()> {
         let libre = matches!(self.transfert, Transfert::Libre)
@@ -290,4 +286,24 @@ impl crate::commun::Backend for Adaptateur {
         }
         fermer(self.cle)
     }
+}
+
+#[test]
+fn echantillon_82574_sans_elargir_les_modes_admis() {
+    use crate::commun::Backend;
+
+    let p = Profil::I82574L;
+    for (statut, mot) in [
+        (0x02, 20),
+        (0x03, 21),
+        (0x42, 200),
+        (0x43, 201),
+        (0x83, 2001),
+    ] {
+        let lien = silicium::lien(p, [0x24; 2], statut).unwrap();
+        let port = Adaptateur::nouveau(1, p, lien.vers_ouverture().unwrap());
+        assert_eq!(port.lien_ouverture(), mot);
+    }
+    assert!(silicium::lien(p, [0x24; 2], 0x82).is_err());
+    assert!(silicium::lien(p, [0x24; 2], 0xc3).is_err());
 }
