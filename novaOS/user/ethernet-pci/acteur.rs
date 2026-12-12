@@ -572,8 +572,16 @@ mod invite_oem {
     }
 
     #[cfg(oem_novanet_ram)]
-    fn recolter(p: &mut Port, b: Binding, alx: bool, rx: bool, rang: u64) -> Result<Enveloppe> {
-        Fil::case(2, rx, rang).envoyer()?;
+    fn recolter(p: &mut Port, b: Binding, alx: bool, rx: bool, rang: u64, differe: bool) -> Result<Enveloppe> {
+        #[cfg(oem_autonome_ram)]
+        if matches!(rang, 257 | 513) {
+            // Le même index ne valide pas l'avis de la génération précédente.
+            exiger(Fil::case(2, rx, rang - 256).envoyer() == Err(REFUSED))?;
+            exiger(receive_for(config(9), 0).err() == Some(WOULD_BLOCK))?;
+        }
+        if !differe {
+            Fil::case(2, rx, rang).envoyer()?;
+        }
         if rx && config(8) == 25 {
             exiger(receive_for(config(9), TIMEOUT).err() == Some(CANCELLED))?;
             exiger(Fil::case(4, true, rang).envoyer() == Err(DENIED))?;
@@ -606,53 +614,67 @@ mod invite_oem {
         let mut dernier = [0; ethernet_v1::wire::FRAME];
         let mut n = 0;
         let mut recus = 0u64;
-        let bilan = super::backend::oem::servir(b, mbits.into(), duplex, |rang, trame, sortie| {
-            let taille = trame.len();
-            exiger((60..=dernier.len()).contains(&taille) && rang != 0 && p.en_vol_ram() == [0, 0])?;
-            let tx = p.emettre(b, 0, trame, &mut dernier).map_err(|_| REFUSED)?;
-            n = taille;
-            exiger(tx.serie == rang && u64::from(tx.index) == (rang-1)%256
-                && p.en_vol_ram() == [1, 0] && dernier[..n] == *trame)?;
-            let mut offre = Enveloppe::neuve(1, false, rang);
-            offre.entete.0[3] = tx.longueur;
-            offre.entete.0[32..48].copy_from_slice(&tx.octets);
-            offre.corps[..n].copy_from_slice(&dernier[..n]);
-            if rang == 1 {
-                offre.entete.0[4..6].copy_from_slice(&2049u16.to_le_bytes());
-                exiger(offre.envoyer(n) == Err(BAD_ARGUMENT))?;
-            }
-            offre.entete.0[4..6].copy_from_slice(&u16::try_from(n).map_err(|_| REFUSED)?.to_le_bytes());
-            if rang == 1 {
-                offre.corps[5] ^= 0x40;
-                exiger(offre.envoyer(n) == Err(REFUSED))?;
-                offre.corps[5] ^= 0x40;
-            }
-            exiger(offre.envoyer(n)? == 128)?;
-            let fin = recolter(p, b, alx, false, rang)?;
-            let w = &fin.entete.0;
-            exiger(usize::from(u16::from_le_bytes([w[6], w[7]])) == n && fin.corps[..n] == *trame)?;
-            let desc = w[32..48].try_into().unwrap();
-            let credit = if alx {
-                p.cons_alx(b, u16::try_from(fin.entete.mot(112)).map_err(|_| REFUSED)?, rang)
+        let mut emis = 0u64;
+        let mut soumettre = |rang: u64, proposition: Option<&[u8]>, sortie: &mut [u8; 1514]| -> Result<usize> {
+            if let Some(trame) = proposition {
+                exiger(emis.checked_add(1) == Some(rang))?;
+                let taille = trame.len();
+                exiger((60..=dernier.len()).contains(&taille) && rang != 0 && p.en_vol_ram() == [0, 0])?;
+                let tx = p.emettre(b, 0, trame, &mut dernier).map_err(|_| REFUSED)?;
+                n = taille;
+                exiger(tx.serie == rang && u64::from(tx.index) == (rang-1)%256
+                    && p.en_vol_ram() == [1, 0] && dernier[..n] == *trame)?;
+                let mut offre = Enveloppe::neuve(1, false, rang);
+                offre.entete.0[3] = tx.longueur;
+                offre.entete.0[32..48].copy_from_slice(&tx.octets);
+                offre.corps[..n].copy_from_slice(&dernier[..n]);
+                if rang == 1 {
+                    offre.entete.0[4..6].copy_from_slice(&2049u16.to_le_bytes());
+                    exiger(offre.envoyer(n) == Err(BAD_ARGUMENT))?;
+                }
+                offre.entete.0[4..6].copy_from_slice(&u16::try_from(n).map_err(|_| REFUSED)?.to_le_bytes());
+                if rang == 1 {
+                    offre.corps[5] ^= 0x40;
+                    exiger(offre.envoyer(n) == Err(REFUSED))?;
+                    offre.corps[5] ^= 0x40;
+                }
+                exiger(offre.envoyer(n)? == 128)?;
+                let fin = recolter(p, b, alx, false, rang, false)?;
+                let w = &fin.entete.0;
+                exiger(usize::from(u16::from_le_bytes([w[6], w[7]])) == n && fin.corps[..n] == *trame)?;
+                let desc = w[32..48].try_into().unwrap();
+                let credit = if alx {
+                    p.cons_alx(b, u16::try_from(fin.entete.mot(112)).map_err(|_| REFUSED)?, rang)
+                } else {
+                    p.dd_intel(b, tx.index, rang, &desc)
+                };
+                exiger(credit == Ok(1))?;
+                solder(false, rang)?;
+                emis = rang;
+                // La disponibilité est seulement une indication. Aucun prêt de
+                // réception ne naît d'un silence et aucun avis ne libère de crédit.
+                if w[120] == 0 {
+                    exiger(p.en_vol_ram() == [0,0])?;
+                    return Ok(0);
+                }
             } else {
-                p.dd_intel(b, tx.index, rang, &desc)
-            };
-            exiger(credit == Ok(1))?;
-            solder(false, rang)?;
-            // La disponibilité est seulement une indication. Aucun prêt de
-            // réception ne naît d'un silence et aucun avis ne libère de crédit.
-            if w[120] == 0 {
-                exiger(p.en_vol_ram() == [0,0])?;
-                return Ok(0);
+                exiger(recus.checked_add(1) == Some(rang))?;
             }
+            #[cfg(oem_autonome_ram)]
+            exiger(p.disponible_rx_oem(b) == Ok(recus.checked_add(1)))?;
             let rx = p.preter_rx(b).map_err(|_| REFUSED)?;
             let suivant = recus.checked_add(1).ok_or(REFUSED)?;
             exiger(rx.serie == suivant && u64::from(rx.index) == recus%256 && p.en_vol_ram() == [0,1])?;
             let mut pret = Fil::case(1, true, suivant);
             pret.0[3] = rx.longueur;
             pret.0[32..48].copy_from_slice(&rx.octets);
+            #[cfg(oem_autonome_ram)]
+            exiger(p.disponible_rx_oem(b) == Ok(None) && p.preter_rx(b).is_err()
+                && p.en_vol_ram() == [0,1])?;
             pret.envoyer()?;
-            let retour = recolter(p, b, alx, true, suivant)?;
+            // Le témoin d'attente n'est ni un avis ni une complétion.
+            exiger(pret.0[120] <= u8::from(cfg!(oem_autonome_ram)))?;
+            let retour = recolter(p, b, alx, true, suivant, pret.0[120] == 1)?;
             let w = &retour.entete.0;
             let k = usize::from(u16::from_le_bytes([w[6], w[7]]));
             let desc = w[32..48].try_into().unwrap();
@@ -661,12 +683,25 @@ mod invite_oem {
             solder(true, suivant)?;
             recus = suivant;
             Ok(k)
-        });
+        };
+        #[cfg(not(oem_autonome_ram))]
+        let bilan = super::backend::oem::servir(b, mbits.into(), duplex,
+            |r, t, s| soumettre(r, Some(t), s));
+        #[cfg(oem_autonome_ram)]
+        let bilan = super::backend::oem::servir_autonome(b, mbits.into(), duplex, soumettre);
         if config(8) == 25 {
             return exiger(bilan == Err(CANCELLED) && p.en_vol_ram() == [0,1]);
         }
-        let [tx, rx, _, _] = bilan?;
-        exiger(rx == recus && tx != 0 && p.en_vol_ram() == [0,0])?;
+        // La coupure entre fragments ne réécrit pas le bilan des anneaux.
+        // Une RX DMA récoltée peut ne jamais avoir été livrée au client.
+        if cfg!(oem_autonome_ram) && config(8) == 24 {
+            exiger(bilan == Err(CANCELLED))?;
+        } else {
+            let [tx, rx, _, _] = bilan?;
+            exiger(tx == emis && rx == recus)?;
+        }
+        let (tx, rx) = (emis, recus);
+        exiger(tx != 0 && p.en_vol_ram() == [0,0])?;
         if config(8) == 24 {
             refus_apres_solde(carte, profil, &dernier[..n], tx, rx)?;
         }
@@ -907,8 +942,11 @@ mod invite_oem {
         }
         #[cfg(oem_novanet_ram)]
         if config(0) == 92 {
+            #[cfg(not(oem_autonome_ram))]
             let bilan = super::backend::oem::client();
-            return if config(8) == 25 { exiger(bilan == Err(CANCELLED)) } else { bilan.map(|_| ()) };
+            #[cfg(oem_autonome_ram)]
+            let bilan = super::backend::oem::client_autonome();
+            return if config(8) == 25 || (cfg!(oem_autonome_ram) && config(8) == 24) { exiger(bilan == Err(CANCELLED)) } else { bilan.map(|_| ()) };
         }
         if config(0) == 98 {
             exiger(Fil::neuf(2,false).envoyer() == Err(DENIED))?;

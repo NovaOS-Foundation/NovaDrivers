@@ -27,6 +27,9 @@ pub struct Descripteur {
     pub longueur: u8,
 }
 
+#[cfg(all(oem_autonome_ram, not(oem_novanet_ram)))]
+compile_error!("La réception autonome exige le profil privé OEM NovaNet RAM");
+
 #[cfg(all(
     oem_novanet_ram,
     any(
@@ -591,11 +594,22 @@ impl Port {
         }
         self.confirmer(1)
     }
-    pub fn preter_rx(&mut self, bail: Binding) -> Result<Descripteur, Erreur> {
+    /// Rang absolu du prochain prêt RX possible, indépendamment de TX.
+    /// La consultation ne réserve rien et ne constate aucune arrivée.
+    /// Un prêt en cours produit Ok(None) tant que le bail reste actif.
+    #[cfg(oem_autonome_ram)]
+    pub fn disponible_rx_oem(&self, bail: Binding) -> Result<Option<u64>, Erreur> {
+        match self.prochain_rx(bail) {
+            Ok(rang) => Ok(Some(rang)),
+            Err(Erreur::Plein) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn prochain_rx(&self, bail: Binding) -> Result<u64, Erreur> {
         self.actif(bail)?;
         #[cfg(any(oem_auto_ram, all(net2_ram, net4_ram, vitesses_ram)))]
         self.accord_ram()?;
-        let index = self.prod_rx as u8;
         let serie = self.prod_rx.checked_add(1).ok_or(Erreur::Etat)?;
         #[cfg(oem_novanet_ram)]
         if self.prod_rx != self.cons_rx {
@@ -604,6 +618,12 @@ impl Port {
         if self.prod_rx - self.cons_rx == u64::from(u8::MAX) {
             return Err(Erreur::Plein);
         }
+        Ok(serie)
+    }
+
+    pub fn preter_rx(&mut self, bail: Binding) -> Result<Descripteur, Erreur> {
+        let serie = self.prochain_rx(bail)?;
+        let index = self.prod_rx as u8;
         let adresse = self.carte.donnees_rx.base + u64::from(index) * TAMPON as u64;
         self.prod_rx = serie;
         Ok(Descripteur {
@@ -1573,7 +1593,7 @@ mod tests_oem_auto {
         #[cfg(oem_novanet_ram)]
         {
             let mut port = Port::ouvrir(p, BAIL, carte, novanet::STATION, novanet::PAIR, 0x0800).unwrap();
-            port.reseau_oem(BAIL, |f, tx| f == dialogue::arp(tx)).unwrap();
+            port.reseau_oem(BAIL, dialogue::autorise).unwrap();
             port
         }
     }
@@ -1706,6 +1726,172 @@ mod tests_oem_auto {
             f[47] = 0x10;
             f[59] = 1;
             assert!(!trame_oem(&f[..60], true));
+        }
+
+        pub(super) fn autorise(f: &[u8], tx: bool) -> bool {
+            #[cfg(oem_autonome_ram)]
+            if !tx && autonome::attendu(f) {
+                return true;
+            }
+            f == arp(tx)
+        }
+
+        #[cfg(oem_autonome_ram)]
+        mod autonome {
+            use super::*;
+
+            // Réponses IPv4/UDP du pair, sans FCS. Sommes IP et UDP calculées
+            // sur les en-têtes ci-dessous et une charge uniforme de 0x5a.
+            const CAS: [(u16, u16, u16); 4] = [
+                (95, 0xb698, 0xa838),
+                (96, 0xb697, 0xa7dc),
+                (97, 0xb696, 0x4dda),
+                (1514, 0xb10d, 0x608c),
+            ];
+
+            fn udp((n, ip, somme): (u16, u16, u16)) -> [u8; FRAME] {
+                let mut f = [0; FRAME];
+                f[..6].copy_from_slice(&STATION);
+                f[6..12].copy_from_slice(&PAIR);
+                f[12..15].copy_from_slice(&[8, 0, 0x45]);
+                f[16..18].copy_from_slice(&(n - 14).to_be_bytes());
+                f[20..24].copy_from_slice(&[0x40, 0, 64, 17]);
+                f[24..26].copy_from_slice(&ip.to_be_bytes());
+                f[26..34].copy_from_slice(&[192, 0, 2, 2, 192, 0, 2, 1]);
+                f[34..36].copy_from_slice(&43000u16.to_be_bytes());
+                f[36..38].copy_from_slice(&42001u16.to_be_bytes());
+                f[38..40].copy_from_slice(&(n - 34).to_be_bytes());
+                f[40..42].copy_from_slice(&somme.to_be_bytes());
+                f[42..usize::from(n)].fill(0x5a);
+                f
+            }
+
+            pub(super) fn attendu(f: &[u8]) -> bool {
+                CAS.iter().any(|&cas| f.len() == usize::from(cas.0) && f == &udp(cas)[..f.len()])
+            }
+
+            fn fin(profil: Profil, index: u8, n: u16) -> [u8; 16] {
+                let mut d = retour(profil, n);
+                if profil == Profil::AlxB0 {
+                    d[..4].copy_from_slice(&((16 * u32::from(index) + 1) << 16).to_le_bytes());
+                    d[12..14].copy_from_slice(&(n + 4).to_le_bytes());
+                }
+                d
+            }
+
+            #[test]
+            fn deux_tours_rx_avant_la_premiere_recolte_tx() {
+                for (profil, id) in PROFILS {
+                    let mut p = pret(profil, id);
+                    assert_eq!(p.disponible_rx_oem(BAIL), Err(Erreur::Etat));
+                    p.confirmer_oem(BAIL, p.lien).unwrap();
+                    let mut tx = None;
+                    for rang in 1..=513u64 {
+                        let j = ((rang - 1) % 256) as u8;
+                        assert_eq!(p.disponible_rx_oem(BAIL), Ok(Some(rang)));
+                        assert_eq!(p.disponible_rx_oem(ANCIEN), Err(Erreur::Liaison));
+                        assert_eq!(p.prod_rx, rang - 1);
+                        let pret = p.preter_rx(BAIL).unwrap();
+                        let alx = profil == Profil::AlxB0;
+                        assert_eq!((pret.serie, pret.index), (rang, j));
+                        assert_eq!(pret.longueur, if alx { 8 } else { 16 });
+                        let adresse = 0x200000 + 2048 * u64::from(j);
+                        assert_eq!(pret.octets[..8], adresse.to_le_bytes());
+                        assert_eq!(pret.octets[8..], [0; 8]);
+
+                        // RX 1 se termine avant tout TX. Dès le deuxième prêt,
+                        // un crédit TX reste engagé jusqu'à la fin des deux tours.
+                        if rang == 2 {
+                            tx = Some(p.emettre(BAIL, 0, &arp(true), &mut [0; 60]).unwrap());
+                        }
+                        let du = u64::from(tx.is_some());
+                        let sans_fin = if alx { [0; 16] } else { pret.octets };
+                        assert_eq!(p.recevoir(BAIL, j, rang, &sans_fin, &[]), Ok(Rx::Attente));
+                        assert_eq!(p.disponible_rx_oem(BAIL), Ok(None));
+                        assert_eq!(p.preter_rx(BAIL), Err(Erreur::Plein));
+                        assert_eq!(p.en_vol_ram(), [du, 1]);
+
+                        // Décaler les longueurs au second passage d'une case.
+                        let cas = CAS[((rang - 1 + (rang - 1) / 256) % 4) as usize];
+                        let n = usize::from(cas.0);
+                        let d = fin(profil, j, cas.0);
+                        assert_eq!(p.recevoir(BAIL, j, rang, &d, &udp(cas)[..n]), Ok(Rx::Trame(n)));
+                        assert_eq!(p.en_vol_ram(), [du, 0]);
+                        assert_eq!((p.cons_rx, p.prod_rx), (rang, rang));
+                    }
+                    assert_eq!(p.disponible_rx_oem(BAIL), Ok(Some(514)));
+                    let tx = tx.unwrap();
+                    assert_eq!((tx.index, tx.serie), (0, 1));
+                    if profil == Profil::AlxB0 {
+                        assert_eq!(p.cons_alx(BAIL, 1, 1), Ok(1));
+                    } else {
+                        let mut dd = tx.octets;
+                        dd[12] = 1;
+                        assert_eq!(p.dd_intel(BAIL, 0, 1, &dd), Ok(1));
+                    }
+                    assert_eq!(p.en_vol_ram(), [0, 0]);
+                    assert_eq!(p.retirer(BAIL), Ok(Etat::Retire));
+                    assert_eq!(p.disponible_rx_oem(BAIL), Err(Erreur::Etat));
+                }
+            }
+
+            #[test]
+            fn meme_index_et_meme_descripteur_ne_valent_pas_un_rang() {
+                for (profil, id) in PROFILS {
+                    let mut p = pret(profil, id);
+                    p.confirmer_oem(BAIL, p.lien).unwrap();
+                    for rang in 1..=256u64 {
+                        let rx = p.preter_rx(BAIL).unwrap();
+                        let d = fin(profil, rx.index, 60);
+                        assert_eq!(p.recevoir(BAIL, rx.index, rang, &d, &arp(false)), Ok(Rx::Trame(60)));
+                    }
+                    let rx = p.preter_rx(BAIL).unwrap();
+                    assert_eq!((rx.index, rx.serie), (0, 257));
+                    let ancien = fin(profil, 0, 60);
+                    assert_eq!(p.recevoir(BAIL, 0, 1, &ancien, &arp(false)), Err(Erreur::Quarantaine));
+                    assert_eq!(p.en_vol_ram(), [0, 1]);
+                    assert_eq!(p.disponible_rx_oem(BAIL), Err(Erreur::Etat));
+                    assert_eq!(p.retirer(BAIL), Ok(Etat::Quarantaine));
+                }
+            }
+
+            #[test]
+            fn perte_avec_rx_seul_ne_libere_pas_le_pret() {
+                for (profil, id) in PROFILS {
+                    let mut p = pret(profil, id);
+                    p.confirmer_oem(BAIL, p.lien).unwrap();
+                    let rx = p.preter_rx(BAIL).unwrap();
+                    assert_eq!(p.recevoir(BAIL, rx.index, rx.serie, &[0; 16], &[]), Ok(Rx::Attente));
+                    assert_eq!(p.disponible_rx_oem(BAIL), Ok(None));
+                    assert_eq!(p.lien(BAIL, [0; 2], 0), Ok(Lien::Coupe));
+                    assert_eq!(p.disponible_rx_oem(BAIL), Err(Erreur::Etat));
+                    assert_eq!(p.preter_rx(BAIL), Err(Erreur::Etat));
+                    assert_eq!(p.retirer(BAIL), Ok(Etat::Quarantaine));
+                    assert_eq!(p.en_vol_ram(), [0, 1]);
+                }
+            }
+
+            #[test]
+            fn consultation_sans_reservation_et_epuisement_sans_bouclage() {
+                for (profil, id) in PROFILS {
+                    let mut p = pret(profil, id);
+                    p.confirmer_oem(BAIL, p.lien).unwrap();
+                    assert_eq!(p.disponible_rx_oem(BAIL), Ok(Some(1)));
+                    assert_eq!(p.lien(BAIL, [0; 2], 0), Ok(Lien::Coupe));
+                    assert_eq!(p.preter_rx(BAIL), Err(Erreur::Etat));
+                    assert_eq!(p.disponible_rx_oem(BAIL), Err(Erreur::Etat));
+                    assert_eq!(p.en_vol_ram(), [0, 0]);
+
+                    // Borne arithmétique seule, sans simuler 2^64 dépôts.
+                    let mut p = pret(profil, id);
+                    p.confirmer_oem(BAIL, p.lien).unwrap();
+                    p.prod_rx = u64::MAX;
+                    p.cons_rx = u64::MAX;
+                    assert_eq!(p.disponible_rx_oem(BAIL), Err(Erreur::Etat));
+                    assert_eq!(p.preter_rx(BAIL), Err(Erreur::Etat));
+                    assert_eq!(p.prod_rx, u64::MAX);
+                }
+            }
         }
 
         fn retour(profil: Profil, n: u16) -> [u8; 16] {
