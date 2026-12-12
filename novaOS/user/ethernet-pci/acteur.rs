@@ -802,7 +802,7 @@ mod invite_oem {
         let (mbits,duplex)=match (resultat,cas) {
             // Le banc demande une proposition favorable malgré le refus
             // local : le courtier doit l'écarter depuis sa propre observation.
-            (Err(_),14 | 20) => (1000,true),
+            (Err(_),14 | 20 | 23) => (1000,true),
             (Ok(Lien::Actif{mbits:100,duplex:true}),15) => (100,true),
             (Ok(Lien::Actif{mbits:1000,duplex:true}),16) => (100,true),
             (Ok(Lien::Actif{mbits,duplex}),_) => (mbits,duplex),
@@ -817,7 +817,7 @@ mod invite_oem {
         };
         let reponse=proposition();
         match cas {
-            14..=17 | 20 => return exiger(reponse==Err(REFUSED)),
+            14..=17 | 20 | 23 => return exiger(reponse==Err(REFUSED)),
             18 => return exiger(reponse==Err(BAD_ADDRESS)),
             3 | 19 | 21 | 22 => return exiger(reponse==Err(REVOKED)),
             _ => reponse?,

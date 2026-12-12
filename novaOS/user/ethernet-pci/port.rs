@@ -573,6 +573,7 @@ impl Cycle {
         c: &mut impl super::phy::Canal,
     ) -> Result<Lien, Erreur> {
         self.pret(b)?;
+        self.port.lien = Lien::Coupe;
         let resultat = super::phy::negocie(self.port.profil, c, id);
         self.port.accepter_sondage(resultat)
     }
