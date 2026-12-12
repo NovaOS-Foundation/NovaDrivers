@@ -185,7 +185,7 @@ pub fn retour_rx(profil: Profil, index: u8, d: &[u8; 16]) -> Result<Rx, Erreur> 
         }
     };
     Ok(
-        if erreurs || !(60..=ethernet_v1::wire::FRAME).contains(&taille) {
+        if erreurs || !(60..=super::wire::FRAME).contains(&taille) {
             Rx::Rejet
         } else {
             Rx::Trame(taille)
