@@ -638,7 +638,8 @@ mod invite_oem {
                 exiger(Fil::case(4, reception, rang).envoyer() == Err(REFUSED))?;
             }
         }
-        Fil::neuf(8, false).envoyer()?;
+        let retrait = Fil::neuf(8, false).envoyer();
+        exiger(retrait == if cas == 29 { Err(REFUSED) } else { Ok(()) })?;
         exiger(Fil::neuf(8, false).envoyer() == Err(REVOKED))
     }
 
@@ -754,7 +755,7 @@ mod invite_oem {
         exiger(config(0) == 91)?;
         let alx = config(7) == 1;
         let cas = config(8);
-        if cas == 27 {
+        if matches!(cas, 27 | 29) {
             let mut ancienne = Fil::case(2, true, 1);
             ancienne.0[8..16].copy_from_slice(&config(12).to_le_bytes());
             ancienne.0[16..24].copy_from_slice(&config(13).to_le_bytes());
