@@ -8,7 +8,9 @@
 mod canal;
 #[path = "../storage/runtime.rs"]
 mod runtime;
-use canal::{Canal, require};
+#[cfg(not(bail_ram))]
+use canal::Canal;
+use canal::require;
 use ethernet_pci::{
     domaine::{Carte, Region, Sens},
     port::Port,
@@ -961,6 +963,12 @@ pub(crate) mod relais {
         let mut f = Fil(*w);
         let n = value(call(PORTAL, config(7), f.0.as_mut_ptr() as u64, 128))?;
         if n != 128 {
+            // Les sondes du dialogue de vitesse exigent un vrai REFUSED.
+            // Une réponse positive tronquée est une erreur de format.
+            #[cfg(vitesses_ram)]
+            if (6..=9).contains(&w[0]) {
+                return Err(BAD_ARGUMENT);
+            }
             return Err(REFUSED);
         }
         *w = f.0;
@@ -995,62 +1003,129 @@ pub(crate) mod relais {
         }
         resultat.is_ok() && w == demande
     }
-    // Liaison privée du pilote NET4 multidébit. Les octets 16..25 ne
-    // recouvrent pas la série d'un fragment : les opérations sont distinctes.
     #[cfg(vitesses_ram)]
-    pub fn negocier(
-        p: &mut ethernet_pci::port::Port,
-        b: ethernet_v1::Binding,
-    ) -> Result<()> {
-        use ethernet_pci::{phy, silicium::Lien};
+    use ethernet_pci::{phy, port::Port, silicium::Lien};
+    #[cfg(vitesses_ram)]
+    use ethernet_v1::Binding;
 
-        fn commande(port: u8, op: u8, g: u64, mode: Option<Lien>) -> Result<[u8; 128]> {
-            let mut w = [0; 128];
-            w[0] = op;
-            w[1] = port;
-            w[8..16].copy_from_slice(&g.to_le_bytes());
-            if let Some(lien) = mode {
-                w[16..25].copy_from_slice(&lien.encoder().ok_or(REFUSED)?);
-            }
-            appel(&mut w)?;
-            if w[0] != op || w[1] != port || w[2..8] != [0; 6] || w[8..16] != g.to_le_bytes()
-                || w[if op == 6 { 31 } else { 25 }..].iter().any(|&octet| octet != 0)
-            {
-                return Err(REFUSED);
-            }
-            Ok(w)
+    // Opérations 6..9 seulement. Le premier dialogue garde ses octets
+    // réservés à zéro. En place, 32..40 distingue deux configurations,
+    // y compris si leurs vitesses et duplex sont identiques.
+    #[cfg(vitesses_ram)]
+    fn commande(
+        port: u8,
+        op: u8,
+        bail: u64,
+        configuration: u64,
+        mode: Option<Lien>,
+    ) -> Result<[u8; 128]> {
+        let mut w = [0; 128];
+        w[0] = op;
+        w[1] = port;
+        w[8..16].copy_from_slice(&bail.to_le_bytes());
+        if let Some(lien) = mode {
+            w[16..25].copy_from_slice(&lien.encoder().ok_or(REFUSED)?);
         }
+        w[32..40].copy_from_slice(&configuration.to_le_bytes());
+        let demande = w;
+        appel(&mut w)?;
+        let fin = if op == 6 { 31 } else { 25 };
+        if w[..16] != demande[..16] || w[fin..] != demande[fin..] {
+            return Err(BAD_ARGUMENT);
+        }
+        Ok(w)
+    }
 
+    #[cfg(vitesses_ram)]
+    fn offre(w: &[u8; 128]) -> Option<([u16; 3], Lien)> {
+        let annonces = [16, 18, 20].map(|i| u16::from_le_bytes([w[i], w[i + 1]]));
+        Some((annonces, Lien::decoder(w[22..31].try_into().ok()?)?))
+    }
+
+    #[cfg(vitesses_ram)]
+    fn lire_mode(w: &[u8; 128]) -> Option<Lien> {
+        Lien::decoder(w[16..25].try_into().ok()?)
+    }
+
+    #[cfg(vitesses_ram)]
+    pub fn negocier(p: &mut Port, b: Binding) -> Result<()> {
         let g = config(2);
         let numero = u8::try_from(b.port).map_err(|_| REFUSED)?;
         if !matches!(numero, 1 | 2) { return Err(REFUSED); }
-        let echanger = |op, generation, demande| commande(numero, op, generation, demande);
+        let echanger = |op, generation, demande| commande(numero, op, generation, 0, demande);
         // Les refus circulent sur le même PORTAL que l'offre retenue.
-        assert_eq!(commande(3 - numero, 6, g, None), Err(REFUSED));
+        assert_eq!(commande(3 - numero, 6, g, 0, None), Err(REFUSED));
         assert_eq!(echanger(6, g.checked_sub(1).ok_or(REFUSED)?, None), Err(REFUSED));
         assert_eq!(echanger(6, g, None), Err(REFUSED));
-        let offre = echanger(6, g, None)?;
-        let port = u16::from_le_bytes([offre[16], offre[17]]);
-        let support = u16::from_le_bytes([offre[18], offre[19]]);
-        let pair = u16::from_le_bytes([offre[20], offre[21]]);
-        let resolu = Lien::decoder(offre[22..31].try_into().unwrap()).ok_or(REFUSED)?;
+        let ([port, support, pair], resolu) = offre(&echanger(6, g, None)?).ok_or(REFUSED)?;
         let preparation = phy::preparer(port, support, pair, resolu).ok_or(REFUSED)?;
         let mode = preparation.lien();
         let Lien::Actif { mbits, duplex } = mode else { return Err(REFUSED) };
         let faux = Lien::Actif { mbits, duplex: !duplex };
         assert_eq!(echanger(7, g, Some(faux)), Err(REFUSED));
-        let configuration = echanger(7, g, Some(mode))?;
-        let relu = Lien::decoder(configuration[16..25].try_into().unwrap()).ok_or(REFUSED)?;
+        let relu = lire_mode(&echanger(7, g, Some(mode))?).ok_or(REFUSED)?;
+        #[cfg(not(renegociation_ram))]
         let controle = p.lier_ram_auto(b, &preparation, port, support, pair, resolu, relu)
             .map_err(|_| REFUSED)?;
+        #[cfg(renegociation_ram)]
+        let controle = preparation.confirmer(port, support, pair, resolu, relu).ok_or(REFUSED)?;
         assert_eq!(echanger(8, g, Some(faux)), Err(REFUSED));
-        let accord = echanger(8, g, Some(controle))?;
-        if Lien::decoder(accord[16..25].try_into().unwrap()) != Some(controle) {
+        if lire_mode(&echanger(8, g, Some(controle))?) != Some(controle) {
             return Err(REFUSED);
         }
         assert_eq!(echanger(8, g, Some(controle)), Err(REFUSED));
-        echanger(9, g, Some(controle))?;
+        if lire_mode(&echanger(9, g, Some(controle))?) != Some(controle) {
+            return Err(REFUSED);
+        }
+        #[cfg(renegociation_ram)]
+        p.lier_ram_auto(b, &preparation, port, support, pair, resolu, relu)
+            .map_err(|_| REFUSED)?;
         Ok(())
+    }
+
+    #[cfg(renegociation_ram)]
+    pub fn renegocier(p: &mut Port, b: Binding) -> Result<()> {
+        let g = config(2);
+        let numero = u8::try_from(b.port).map_err(|_| REFUSED)?;
+        if !matches!(numero, 1 | 2) || b.incarnation != g {
+            return Err(REFUSED);
+        }
+        let echanger = |op, c, mode| commande(numero, op, g, c, mode);
+        p.renegocier_ram(
+            b,
+            |c| offre(&echanger(6, c, None).ok()?),
+            |c, mode| lire_mode(&echanger(7, c, Some(mode)).ok()?),
+            |c, mode| {
+                let Lien::Actif { mbits, duplex } = mode else { return None };
+                let faux = Lien::Actif { mbits, duplex: !duplex };
+                assert_eq!(echanger(8, c.checked_sub(1)?, Some(mode)), Err(REFUSED));
+                assert_eq!(echanger(8, c, Some(faux)), Err(REFUSED));
+                if lire_mode(&echanger(8, c, Some(mode)).ok()?)? != mode {
+                    return None;
+                }
+                assert_eq!(echanger(8, c, Some(mode)), Err(REFUSED));
+                let retour = echanger(9, c, Some(mode)).ok()?;
+                let generation = u64::from_le_bytes(retour[32..40].try_into().ok()?);
+                Some((generation, lire_mode(&retour)?))
+            },
+        )
+        .map_err(|_| REFUSED)
+    }
+
+    #[cfg(renegociation_ram)]
+    pub fn transition_occupee(p: &mut Port, b: Binding) {
+        let etat = (p.generation_ram(), p.mode_ram(), p.en_vol_ram());
+        assert!(etat.0 > 0 && etat.1.is_some() && etat.2 != [0, 0]);
+        assert_eq!(
+            p.renegocier_ram(b, |_| panic!(), |_, _| panic!(), |_, _| panic!()),
+            Err(ethernet_pci::silicium::Erreur::Etat)
+        );
+        let port = u8::try_from(b.port).unwrap();
+        assert_eq!(
+            commande(port, 6, config(2), etat.0.checked_add(1).unwrap(), None),
+            Err(REFUSED)
+        );
+        assert_eq!((p.generation_ram(), p.mode_ram(), p.en_vol_ram()), etat);
     }
     pub fn ancien() -> Result<()> {
         let mut w = [0; 128];

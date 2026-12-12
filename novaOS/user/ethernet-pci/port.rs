@@ -34,6 +34,11 @@ pub struct Port {
     // None avant accord. Après coupure, Some(Coupe) interdit de reprendre ce bail.
     #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
     automatique: Option<Lien>,
+    // Le numéro de configuration est propre au lien, jamais au bail.
+    #[cfg(renegociation_ram)]
+    generation_lien: u64,
+    #[cfg(renegociation_ram)]
+    capacites_lien: [u16; 2],
     profil: Profil,
     configuration: usize,
     bail: Binding,
@@ -92,6 +97,10 @@ impl Port {
             reseau_ram: None,
             #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
             automatique: None,
+            #[cfg(renegociation_ram)]
+            generation_lien: 0,
+            #[cfg(renegociation_ram)]
+            capacites_lien: [0; 2],
             configuration: 0,
             etat: Etat::Preparation,
             lien: Lien::Coupe,
@@ -223,9 +232,75 @@ impl Port {
         let Some(mode) = config.confirmer(port, support, pair, resolu, relu) else {
             return self.incertain();
         };
+        #[cfg(renegociation_ram)]
+        {
+            self.generation_lien = 1;
+            self.capacites_lien = [port, support];
+        }
         self.automatique = Some(mode);
         self.lien = mode;
         Ok(mode)
+    }
+
+    /// Dernière configuration confirmée. Zéro avant le premier accord.
+    #[cfg(renegociation_ram)]
+    pub fn generation_ram(&self) -> u64 {
+        self.generation_lien
+    }
+
+    #[cfg(renegociation_ram)]
+    pub fn mode_ram(&self) -> Option<Lien> {
+        if self.etat != Etat::Actif || self.generation_lien == 0 {
+            return None;
+        }
+        self.accord_ram().ok()?;
+        self.automatique
+    }
+
+    #[cfg(renegociation_ram)]
+    fn suspendre_ram(&mut self, b: Binding) -> Result<u64, Erreur> {
+        self.actif(b)?;
+        if self.mode_ram().is_none() || self.en_vol_ram() != [0, 0] {
+            return Err(Erreur::Etat);
+        }
+        let Some(suivante) = self.generation_lien.checked_add(1) else {
+            return self.incertain();
+        };
+        // Fermer TX et RX avant le premier échange avec le courtier.
+        // Aucune série ni aucun crédit ne repart à zéro.
+        self.automatique = Some(Lien::Negociation);
+        self.lien = Lien::Negociation;
+        Ok(suivante)
+    }
+
+    /// Transition sur un lien toujours admis. Le courtier sérialise chaque
+    /// opération avec la fermeture et revalide l'accord au dernier retour.
+    /// Une offre ou une réponse incertaine ne rouvre jamais l'ancien mode.
+    #[cfg(renegociation_ram)]
+    pub fn renegocier_ram(
+        &mut self,
+        b: Binding,
+        offrir: impl FnOnce(u64) -> Option<([u16; 3], Lien)>,
+        configurer: impl FnOnce(u64, Lien) -> Option<Lien>,
+        confirmer: impl FnOnce(u64, Lien) -> Option<(u64, Lien)>,
+    ) -> Result<(), Erreur> {
+        let suivante = self.suspendre_ram(b)?;
+        let accord = (|| {
+            let ([port, support, pair], resolu) = offrir(suivante)?;
+            (self.capacites_lien == [port, support]).then_some(())?;
+            let plan = super::phy::preparer(port, support, pair, resolu)?;
+            let relu = configurer(suivante, plan.lien())?;
+            let mode = plan.confirmer(port, support, pair, resolu, relu)?;
+            let (generation, retour) = confirmer(suivante, mode)?;
+            (generation == suivante && retour == mode).then_some(mode)
+        })();
+        let Some(mode) = accord else {
+            return self.incertain();
+        };
+        self.generation_lien = suivante;
+        self.automatique = Some(mode);
+        self.lien = mode;
+        Ok(())
     }
 
     #[cfg(all(net2_ram, net4_ram, vitesses_ram))]
@@ -1158,5 +1233,159 @@ mod tests_ram {
                 assert_eq!(port.en_vol_ram(), [0, 0]);
             }
         }
+    }
+
+    #[cfg(renegociation_ram)]
+    fn port_actif(profil: Profil) -> Port {
+        let mut p = ouvrir(profil, false);
+        p.reseau_ram(TITRE, |f, _| f[12..14] == [8, 0]).unwrap();
+        let mode = Lien::Actif { mbits: 100_000, duplex: true };
+        let plan = super::super::phy::preparer(127, 127, 127, mode).unwrap();
+        assert_eq!((p.generation_ram(), p.mode_ram()), (0, None));
+        p.soumettre_anneaux(TITRE, |_| true).unwrap();
+        p.lier_ram_auto(TITRE, &plan, 127, 127, 127, mode, mode).unwrap();
+        assert_eq!((p.generation_ram(), p.mode_ram()), (1, Some(mode)));
+        p
+    }
+
+    #[cfg(renegociation_ram)]
+    #[test]
+    fn meme_port_memes_series_et_generations_distinctes_meme_a_vitesse_egale() {
+        for profil in [Profil::I219Tgp, Profil::AlxB0] {
+            let mut p = port_actif(profil);
+            for (g, pair, mbits) in [(2, 15, 2_500), (3, 127, 100_000), (4, 65, 100_000)] {
+                let mode = Lien::Actif { mbits, duplex: true };
+                offres(&mut p, true);
+                let rang = g - 1;
+                // Un descripteur soldé dans chaque sens avant le changement.
+                if profil == Profil::I219Tgp {
+                    let i = (rang - 1) as u8;
+                    let mut d = silicium::decrire_tx(profil, 0x100000 + (rang - 1) * 2048, 60);
+                    d[12] = 1;
+                    assert!(p.dd_intel(TITRE, i, rang, &d).unwrap() != 0);
+                } else {
+                    assert!(p.cons_alx(TITRE, rang as u16, rang).unwrap() != 0);
+                }
+                assert_eq!(p.suspendre_ram(TITRE), Err(Erreur::Etat));
+                assert_eq!(p.en_vol_ram(), [0, 1]);
+                let mut retour = [0; 16];
+                if profil == Profil::I219Tgp {
+                    retour[8] = 3;
+                    retour[12] = 60;
+                } else {
+                    retour[2] = ((rang - 1) * 16 + 1) as u8;
+                    retour[12] = 64;
+                    retour[15] = 128;
+                }
+                let mut trame = [0; 60];
+                trame[..6].copy_from_slice(&A);
+                trame[6..12].copy_from_slice(&B);
+                trame[12..14].copy_from_slice(&[8, 0]);
+                assert_eq!(
+                    p.recevoir(TITRE, (rang - 1) as u8, rang, &retour, &trame),
+                    Ok(Rx::Trame(60))
+                );
+                p.renegocier_ram(
+                    TITRE,
+                    |numero| {
+                        assert_eq!(numero, g);
+                        Some(([127, 127, pair], mode))
+                    },
+                    |numero, choisi| {
+                        assert_eq!((numero, choisi), (g, mode));
+                        Some(mode)
+                    },
+                    |numero, relu| {
+                        assert_eq!((numero, relu), (g, mode));
+                        Some((g, mode))
+                    },
+                ).unwrap();
+                assert_eq!((p.generation_ram(), p.mode_ram()), (g, Some(mode)));
+                assert_eq!((p.prod_tx, p.prod_rx, p.cons_tx, p.cons_rx), (rang, rang, rang, rang));
+                assert_eq!(p.bail, TITRE);
+                assert!(p.soumettre_anneaux(TITRE, |_| panic!()).is_err());
+            }
+            assert_eq!(p.retirer(TITRE), Ok(Etat::Retire));
+            assert_eq!(p.mode_ram(), None);
+        }
+    }
+
+    #[cfg(renegociation_ram)]
+    #[test]
+    fn suspension_refusee_sur_dette_et_depots_fermes_pendant_transition() {
+        for profil in [Profil::I219Tgp, Profil::AlxB0] {
+            let mut p = port_actif(profil);
+            let ancien = Binding { incarnation: 2, ..TITRE };
+            assert_eq!(p.suspendre_ram(ancien), Err(Erreur::Liaison));
+            offres(&mut p, true);
+            assert_eq!(
+                p.renegocier_ram(TITRE, |_| panic!(), |_, _| panic!(), |_, _| panic!()),
+                Err(Erreur::Etat)
+            );
+            assert_eq!(p.en_vol_ram(), [1, 1]);
+            assert_eq!(p.generation_ram(), 1);
+            assert_eq!(p.retirer(TITRE), Ok(Etat::Quarantaine));
+
+            let mut p = port_actif(profil);
+            assert_eq!(p.suspendre_ram(TITRE), Ok(2));
+            assert_eq!((p.mode_ram(), p.generation_ram()), (None, 1));
+            assert_eq!(p.suspendre_ram(TITRE), Err(Erreur::Etat));
+            offres(&mut p, false);
+            assert_eq!(p.en_vol_ram(), [0, 0]);
+        }
+    }
+
+    #[cfg(renegociation_ram)]
+    #[test]
+    fn echec_de_transition_sans_retour_au_mode_precedent() {
+        let plein = Lien::Actif { mbits: 100_000, duplex: true };
+        let reduit = Lien::Actif { mbits: 2_500, duplex: true };
+        for cas in 0..=10 {
+            let mut p = port_actif(Profil::AlxB0);
+            let resultat = p.renegocier_ram(
+                TITRE,
+                |_| match cas {
+                    0 => None,
+                    1 => Some(([127, 127, 0], Lien::Coupe)),
+                    2 => Some(([63, 127, 15], reduit)),
+                    3 => Some(([127, 63, 15], reduit)),
+                    4 => Some(([127, 127, 127], reduit)),
+                    _ => Some(([127, 127, 15], reduit)),
+                },
+                |_, _| match cas {
+                    5 => None,
+                    6 => Some(plein),
+                    7 => Some(Lien::Actif { mbits: 2_500, duplex: false }),
+                    8..=10 => Some(reduit),
+                    _ => panic!("configuration inattendue"),
+                },
+                |g, _| match cas {
+                    8 => None,
+                    9 => Some((g - 1, reduit)),
+                    10 => Some((g, plein)),
+                    _ => panic!("confirmation inattendue"),
+                },
+            );
+            assert_eq!(resultat, Err(Erreur::Quarantaine));
+            assert_eq!((p.mode_ram(), p.generation_ram()), (None, 1));
+            assert_eq!(p.suspendre_ram(TITRE), Err(Erreur::Etat));
+            offres(&mut p, false);
+            assert_eq!(p.retirer(TITRE), Ok(Etat::Quarantaine));
+        }
+    }
+
+    #[cfg(renegociation_ram)]
+    #[test]
+    fn coupure_ou_epuisement_interdit_la_transition() {
+        let mut p = port_actif(Profil::I219Tgp);
+        assert_eq!(p.lien(TITRE, [0; 2], 0), Ok(Lien::Coupe));
+        assert_eq!(p.suspendre_ram(TITRE), Err(Erreur::Etat));
+        offres(&mut p, false);
+
+        let mut p = port_actif(Profil::AlxB0);
+        p.generation_lien = u64::MAX;
+        assert_eq!(p.suspendre_ram(TITRE), Err(Erreur::Quarantaine));
+        assert_eq!((p.generation_ram(), p.mode_ram()), (u64::MAX, None));
+        offres(&mut p, false);
     }
 }
