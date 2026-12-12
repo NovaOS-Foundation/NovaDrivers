@@ -711,7 +711,14 @@ mod invite_oem {
             refus_apres_solde(carte, profil, &dernier[..n], tx, rx)?;
         }
         exiger(p.retirer(b) == Ok(ethernet_pci::port::Etat::Retire))?;
-        Fil::neuf(8, false).envoyer()?;
+        let retrait = Fil::neuf(8, false).envoyer();
+        // La session est terminée des deux côtés. Un veto de retrait
+        // ne doit pas abandonner le client au rendez-vous des bilans.
+        #[cfg(oem_observe_ram)]
+        if retrait == Err(REFUSED) {
+            super::attendre_comparaison();
+        }
+        retrait?;
         exiger(Fil::neuf(8, false).envoyer() == Err(REVOKED))
     }
 
@@ -1170,14 +1177,19 @@ mod invite_oem {
     }
 }
 
+#[cfg(all(bail_ram, oem_ram, oem_novanet_ram, target_arch = "x86_64"))]
+fn attendre_comparaison() {
+    canal::mark(28, 1);
+    while canal::cfg(29) == 0 { call(THREAD_YIELD, 0, 0, 0); }
+}
+
 #[cfg(all(bail_ram, oem_ram, target_arch = "x86_64"))]
 #[unsafe(no_mangle)]
 extern "C" fn run() -> ! {
     let code = invite_oem::executer().err().unwrap_or(OK);
     #[cfg(oem_novanet_ram)]
     if matches!(config(0), 91 | 92) && code == OK {
-        canal::mark(28, 1);
-        while canal::cfg(29) == 0 { call(THREAD_YIELD, 0, 0, 0); }
+        attendre_comparaison();
     }
     exit(code)
 }
