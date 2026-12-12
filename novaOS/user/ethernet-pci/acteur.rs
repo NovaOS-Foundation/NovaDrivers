@@ -590,7 +590,6 @@ mod invite_oem {
             let mut charge = [0xcc; ethernet_v1::wire::FRAME];
             let tx = p.emettre(b, 0, &trame[..utile], &mut charge).map_err(|_| REFUSED)?;
             exiger(charge[..fil] == trame[..fil] && charge[fil] == 0xcc)?;
-            let rx = p.preter_rx(b).map_err(|_| REFUSED)?;
             let mut offre = Enveloppe::neuve(1, false, rang);
             offre.entete.0[3] = tx.longueur;
             offre.entete.0[32..48].copy_from_slice(&tx.octets);
@@ -600,6 +599,17 @@ mod invite_oem {
                 exiger(offre.envoyer(utile) == Err(BAD_ARGUMENT))?;
             }
             offre.entete.0[4..6].copy_from_slice(&(utile as u16).to_le_bytes());
+            // Le processus d'essai termine lui-même son exécution sans
+            // récolter le deuxième TX. Aucun prêt RX fictif au rang 2.
+            #[cfg(not(oem_auto_ram))]
+            if rang == 2 && matches!(cas, 30..=33) {
+                exiger(utile == 157 && offre.envoyer(utile)? == 128)?;
+                if cas == 33 {
+                    Fil::case(2, false, rang).envoyer()?;
+                }
+                return Err(125);
+            }
+            let rx = p.preter_rx(b).map_err(|_| REFUSED)?;
             #[cfg(not(oem_auto_ram))]
             if i == 1 && matches!(cas, 24 | 26 | 28) {
                 // Refus avant le deuxième engagement. Le même descripteur est
