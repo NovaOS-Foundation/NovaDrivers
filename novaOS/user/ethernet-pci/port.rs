@@ -7,10 +7,9 @@ use super::{
     selection::Profil,
     silicium::{self, Erreur, Irq, Lien, Rx},
 };
-use ethernet_v1::{
-    Binding,
-    wire::{FRAME, LIMIT},
-};
+use ethernet_v1::{Binding, wire::LIMIT};
+#[cfg(any(test, not(oem_novanet_ram)))]
+use ethernet_v1::wire::FRAME;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Etat {
@@ -28,7 +27,26 @@ pub struct Descripteur {
     pub longueur: u8,
 }
 
+#[cfg(all(
+    oem_novanet_ram,
+    any(
+        not(all(oem_ram, oem_auto_ram)),
+        net2_ram, net3_ram, net4_ram, vitesses_ram, renegociation_ram,
+        all(target_os = "none", not(target_arch = "x86_64"))
+    )
+))]
+compile_error!("Le dialogue OEM NovaNet exige le seul profil OEM automatique RAM Q35");
+
+#[cfg(oem_novanet_ram)]
+use super::silicium::novanet;
+#[cfg(oem_novanet_ram)]
+pub use super::silicium::trame_oem;
+
 pub struct Port {
+    #[cfg(oem_novanet_ram)]
+    reseau_oem: Option<fn(&[u8], bool) -> bool>,
+    #[cfg(oem_novanet_ram)]
+    confirme_oem: bool,
     #[cfg(net2_ram)]
     reseau_ram: Option<fn(&[u8], bool) -> bool>,
     // None avant accord. Après coupure, Some(Coupe) interdit de reprendre ce bail.
@@ -93,6 +111,10 @@ impl Port {
             station,
             pair,
             ethertype,
+            #[cfg(oem_novanet_ram)]
+            reseau_oem: None,
+            #[cfg(oem_novanet_ram)]
+            confirme_oem: false,
             #[cfg(net2_ram)]
             reseau_ram: None,
             #[cfg(any(oem_auto_ram, all(net2_ram, net4_ram, vitesses_ram)))]
@@ -113,6 +135,49 @@ impl Port {
         })
     }
 
+    /// Le superviseur choisit cet acteur isolé et fournit le bail avant le
+    /// premier dépôt. Le décodeur NovaNet est lié statiquement à l'acteur.
+    /// Son veto s'ajoute à la politique du Port sans conférer de droit.
+    #[cfg(oem_novanet_ram)]
+    pub fn reseau_oem(
+        &mut self,
+        b: Binding,
+        verifier: fn(&[u8], bool) -> bool,
+    ) -> Result<(), Erreur> {
+        if self.bail != b
+            || b.boot == *b"NET2-ISOLATION01"
+            || self.etat != Etat::Preparation
+            || self.configuration != 0
+            || self.reseau_oem.is_some()
+            || !matches!(self.profil, Profil::I219Tgp | Profil::AlxB0)
+            || self.station != novanet::STATION
+            || self.pair != novanet::PAIR
+            || self.ethertype != 0x0800
+        {
+            return Err(Erreur::Liaison);
+        }
+        self.reseau_oem = Some(verifier);
+        Ok(())
+    }
+
+    /// Confirmation locale après le succès PORTAL de l'opération 6. Le
+    /// courtier conserve sa propre décision d'armement et son contrôle du bail.
+    #[cfg(oem_novanet_ram)]
+    pub fn confirmer_oem(&mut self, b: Binding, lien: Lien) -> Result<(), Erreur> {
+        self.actif(b)?;
+        if self.confirme_oem
+            || self.configuration != 10
+            || self.reseau_oem.is_none()
+            || self.automatique != Some(lien)
+            || self.lien != lien
+            || !matches!(lien, Lien::Actif { duplex: true, .. })
+        {
+            return Err(Erreur::Etat);
+        }
+        self.confirme_oem = true;
+        Ok(())
+    }
+
     /// Lot privé des deux profils isolés. Le courtier vérifie ses propres
     /// propositions. Son retour IPC complet conditionne seulement l'état
     /// local du port. Il ne prouve ni drainage ni exécution sur silicium.
@@ -128,6 +193,10 @@ impl Port {
             || self.configuration != 0
             || !matches!(self.profil, Profil::I219Tgp | Profil::AlxB0)
         {
+            return Err(Erreur::Etat);
+        }
+        #[cfg(oem_novanet_ram)]
+        if self.reseau_oem.is_none() {
             return Err(Erreur::Etat);
         }
         let etape = |i| super::registres::bases(self.profil, &self.carte, i);
@@ -158,6 +227,10 @@ impl Port {
             return Err(Erreur::Liaison);
         }
         if self.etat != Etat::Preparation || self.configuration != etape {
+            return Err(Erreur::Etat);
+        }
+        #[cfg(oem_novanet_ram)]
+        if self.reseau_oem.is_none() {
             return Err(Erreur::Etat);
         }
         let ecriture = super::registres::bases(self.profil, &self.carte, etape)?;
@@ -326,11 +399,17 @@ impl Port {
     }
 
     /// Compteurs des prêts encore imputés, y compris en quarantaine.
-    #[cfg(net2_ram)]
+    #[cfg(any(net2_ram, oem_novanet_ram))]
     pub fn en_vol_ram(&self) -> [u64; 2] {
         [self.prod_tx - self.cons_tx, self.prod_rx - self.cons_rx]
     }
 
+    #[cfg(oem_novanet_ram)]
+    fn filtre(&self, trame: &[u8], tx: bool) -> bool {
+        trame_oem(trame, tx) && self.reseau_oem.is_some_and(|verifier| verifier(trame, tx))
+    }
+
+    #[cfg(not(oem_novanet_ram))]
     fn filtre(&self, trame: &[u8], tx: bool) -> bool {
         let (src, dst) = if tx {
             (self.station, self.pair)
@@ -427,6 +506,10 @@ impl Port {
             return Err(Erreur::Taille);
         }
         let occupes = self.prod_tx - self.cons_tx;
+        #[cfg(oem_novanet_ram)]
+        if occupes != 0 {
+            return Err(Erreur::Plein);
+        }
         if occupes == LIMIT as u64 {
             return Err(Erreur::Plein);
         }
@@ -514,6 +597,10 @@ impl Port {
         self.accord_ram()?;
         let index = self.prod_rx as u8;
         let serie = self.prod_rx.checked_add(1).ok_or(Erreur::Etat)?;
+        #[cfg(oem_novanet_ram)]
+        if self.prod_rx != self.cons_rx {
+            return Err(Erreur::Plein);
+        }
         if self.prod_rx - self.cons_rx == u64::from(u8::MAX) {
             return Err(Erreur::Plein);
         }
@@ -550,7 +637,14 @@ impl Port {
         if self.cons_rx == self.prod_rx {
             return self.incertain();
         }
+        // Le dialogue privé exige une fin attribuable et une copie de la
+        // taille exacte hors FCS. Sur discordance, le prêt reste compté.
+        #[cfg(oem_novanet_ram)]
+        if rx != Rx::Trame(copie.len()) || !self.filtre(copie, false) {
+            return self.incertain();
+        }
         self.cons_rx += 1;
+        #[cfg(not(oem_novanet_ram))]
         if let Rx::Trame(n) = rx {
             if copie.len() != n {
                 return self.incertain();
@@ -1420,6 +1514,10 @@ impl Port {
     fn accord_ram(&self) -> Result<(), Erreur> {
         // Un sondage générique ou un retour apparent du lien ne peut
         // donner un crédit ni créer un nouveau prêt sur ce bail.
+        #[cfg(oem_novanet_ram)]
+        if !self.confirme_oem {
+            return Err(Erreur::Etat);
+        }
         if self.automatique != Some(self.lien) || !matches!(self.lien, Lien::Actif { .. }) {
             return Err(Erreur::Etat);
         }
@@ -1468,7 +1566,221 @@ mod tests_oem_auto {
             donnees_tx: region(0x100000, 128, Lire),
             donnees_rx: region(0x200000, 128, Ecrire),
         };
-        Port::ouvrir(p, BAIL, carte, [2; 6], [4; 6], 0x0800).unwrap()
+        #[cfg(not(oem_novanet_ram))]
+        {
+            Port::ouvrir(p, BAIL, carte, [2; 6], [4; 6], 0x0800).unwrap()
+        }
+        #[cfg(oem_novanet_ram)]
+        {
+            let mut port = Port::ouvrir(p, BAIL, carte, novanet::STATION, novanet::PAIR, 0x0800).unwrap();
+            port.reseau_oem(BAIL, |f, tx| f == dialogue::arp(tx)).unwrap();
+            port
+        }
+    }
+
+    #[cfg(oem_novanet_ram)]
+    mod dialogue {
+        use super::*;
+        use novanet::{PAIR, STATION};
+
+        const ANCIEN: Binding = Binding { incarnation: 6, ..BAIL };
+
+        pub(super) fn arp(tx: bool) -> [u8; 60] {
+            let mut f = [0; 60];
+            let src = if tx { STATION } else { PAIR };
+            f[..6].copy_from_slice(&if tx { [255; 6] } else { STATION });
+            f[6..12].copy_from_slice(&src);
+            f[12..21].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0]);
+            f[21] = if tx { 1 } else { 2 };
+            f[22..28].copy_from_slice(&src);
+            f[28..32].copy_from_slice(&[192, 0, 2, if tx { 1 } else { 2 }]);
+            if !tx {
+                f[32..38].copy_from_slice(&STATION);
+            }
+            f[38..42].copy_from_slice(&[192, 0, 2, if tx { 2 } else { 1 }]);
+            f
+        }
+
+        fn pret(profil: Profil, id: u32) -> Port {
+            let mut p = ouvrir(profil);
+            p.soumettre_anneaux(BAIL, |_| true).unwrap();
+            let lu = if profil == Profil::AlxB0 { 0xa800 } else { 0x83 };
+            p.sonder_automatique(BAIL, id, &image(id, 0x4141, 0x3800, lu)).unwrap();
+            p
+        }
+
+        #[test]
+        fn politique_obligatoire_une_fois_sur_le_seul_bail_oem() {
+            for (profil, _) in PROFILS {
+                let carte = ouvrir(profil).carte;
+                for (b, a, r, ty) in [
+                    (Binding { boot: *b"NET2-ISOLATION01", ..BAIL }, STATION, PAIR, 0x0800),
+                    (BAIL, [2; 6], PAIR, 0x0800),
+                    (BAIL, STATION, [4; 6], 0x0800),
+                    (BAIL, STATION, PAIR, 0x88b5),
+                ] {
+                    let mut p = Port::ouvrir(profil, b, carte, a, r, ty).unwrap();
+                    assert_eq!(p.reseau_oem(b, trame_oem), Err(Erreur::Liaison));
+                    assert_eq!(p.soumettre_anneaux(b, |_| panic!()), Err(Erreur::Etat));
+                }
+                let mut p = Port::ouvrir(profil, BAIL, carte, STATION, PAIR, 0x0800).unwrap();
+                assert_eq!(p.reseau_oem(ANCIEN, trame_oem), Err(Erreur::Liaison));
+                assert_eq!(p.configuration_anneaux(BAIL, 0), Err(Erreur::Etat));
+                p.reseau_oem(BAIL, |_, _| false).unwrap();
+                assert_eq!(p.reseau_oem(BAIL, trame_oem), Err(Erreur::Liaison));
+                assert!(!p.filtre(&arp(true), true));
+                p.soumettre_anneaux(BAIL, |_| true).unwrap();
+                assert_eq!(p.reseau_oem(BAIL, trame_oem), Err(Erreur::Liaison));
+            }
+        }
+
+        #[test]
+        fn adresses_sens_groupes_tailles_et_bourrage() {
+            for tx in [false, true] {
+                let f = arp(tx);
+                assert!(trame_oem(&f, tx));
+                assert!(!trame_oem(&f, !tx));
+                for i in [0, 6, 12, 21, 22, 28, 32, 38, 42, 59] {
+                    let mut autre = f;
+                    autre[i] ^= 1;
+                    assert!(!trame_oem(&autre, tx));
+                }
+            }
+            // Enveloppe DHCPv6. La somme et la transaction sont vérifiées
+            // séparément par NovaNet dans l'acteur et le service.
+            let mut f = [0; 66];
+            f[..6].copy_from_slice(&[0x33, 0x33, 0, 1, 0, 2]);
+            f[6..12].copy_from_slice(&STATION);
+            f[12..22].copy_from_slice(&[0x86, 0xdd, 0x60, 0, 0, 0, 0, 12, 17, 64]);
+            f[22..38].copy_from_slice(&[0xfe, 0x80, 0, 0, 0, 0, 0, 0, 80, 84, 0, 255, 254, 18, 52, 86]);
+            f[38..54].copy_from_slice(&[0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2]);
+            f[54..60].copy_from_slice(&[2, 34, 2, 35, 0, 12]);
+            f[62] = 1;
+            assert!(trame_oem(&f, true));
+            assert!(!trame_oem(&f, false));
+            for i in [3, 5, 6, 14, 18, 19, 20, 22, 38, 53, 55, 57, 59, 62] {
+                let mut autre = f;
+                autre[i] ^= 0x10;
+                assert!(!trame_oem(&autre, true), "{i}");
+            }
+            for n in 0..f.len() {
+                assert!(!trame_oem(&f[..n], true));
+            }
+            assert!(!trame_oem(&[0; FRAME + 1], false));
+        }
+
+        #[test]
+        fn longueur_udp_et_couples_de_ports_sans_extension_implicite() {
+            // Le prédicat du courtier examine l'enveloppe, le décodeur
+            // NovaNet applique ses propres contrôles de somme en plus.
+            let mut f = [0; FRAME];
+            f[..6].copy_from_slice(&PAIR);
+            f[6..12].copy_from_slice(&STATION);
+            f[12..15].copy_from_slice(&[8, 0, 0x45]);
+            f[22..24].copy_from_slice(&[64, 17]);
+            f[26..34].copy_from_slice(&[192, 0, 2, 1, 192, 0, 2, 2]);
+            f[34..36].copy_from_slice(&42001u16.to_be_bytes());
+            f[36..38].copy_from_slice(&43000u16.to_be_bytes());
+            for n in [28u16, 29, 46, 47, 1500] {
+                f[16..18].copy_from_slice(&n.to_be_bytes());
+                f[38..40].copy_from_slice(&(n - 20).to_be_bytes());
+                let trame = &f[..(14 + usize::from(n)).max(60)];
+                assert!(trame_oem(trame, true));
+                for i in [0, 5, 6, 14, 16, 20, 21, 23, 26, 30, 35, 37, 39] {
+                    let mut autre = f;
+                    autre[i] ^= 1;
+                    assert!(!trame_oem(&autre[..trame.len()], true), "{n} {i}");
+                }
+            }
+            f[16..18].copy_from_slice(&u16::MAX.to_be_bytes());
+            assert!(!trame_oem(&f, true));
+            f[16..18].copy_from_slice(&40u16.to_be_bytes());
+            f[23] = 6;
+            f[34..36].copy_from_slice(&42101u16.to_be_bytes());
+            f[36..38].copy_from_slice(&43100u16.to_be_bytes());
+            f[46] = 0x50;
+            f[47] = 0x02;
+            assert!(trame_oem(&f[..60], true));
+            f[47] = 0x12;
+            assert!(!trame_oem(&f[..60], true));
+            f[47] = 0x10;
+            f[59] = 1;
+            assert!(!trame_oem(&f[..60], true));
+        }
+
+        fn retour(profil: Profil, n: u16) -> [u8; 16] {
+            let mut d = [0; 16];
+            if profil == Profil::AlxB0 {
+                d[2] = 1;
+                d[15] = 0x80;
+            } else {
+                d[8] = 3;
+            }
+            d[12..14].copy_from_slice(&n.to_le_bytes());
+            d
+        }
+
+        #[test]
+        fn aucun_pret_avant_confirmation_et_un_engagement_par_sens() {
+            for (profil, id) in PROFILS {
+                let mut p = pret(profil, id);
+                let mut tampon = [0xcc; 61];
+                assert_eq!(p.confirmer_oem(ANCIEN, p.lien), Err(Erreur::Liaison));
+                assert_eq!(p.confirmer_oem(BAIL, Lien::Coupe), Err(Erreur::Etat));
+                assert_eq!(p.preter_rx(BAIL), Err(Erreur::Etat));
+                assert_eq!(p.emettre(BAIL, 0, &arp(true), &mut tampon), Err(Erreur::Etat));
+                p.confirmer_oem(BAIL, p.lien).unwrap();
+                assert_eq!(p.confirmer_oem(BAIL, p.lien), Err(Erreur::Etat));
+                assert_eq!(p.preter_rx(ANCIEN), Err(Erreur::Liaison));
+                assert_eq!(p.emettre(ANCIEN, 0, &arp(true), &mut tampon), Err(Erreur::Liaison));
+                assert_eq!(p.emettre(BAIL, 0, &arp(false), &mut tampon), Err(Erreur::Filtre));
+                assert_eq!(tampon, [0xcc; 61]);
+                assert_eq!(p.en_vol_ram(), [0, 0]);
+                let tx = p.emettre(BAIL, 0, &arp(true), &mut tampon).unwrap();
+                assert_eq!(tampon[..60], arp(true));
+                assert_eq!(tampon[60], 0xcc);
+                assert_eq!(p.emettre(BAIL, 1, &arp(true), &mut tampon), Err(Erreur::Plein));
+                let rx = p.preter_rx(BAIL).unwrap();
+                assert_eq!(rx.longueur, if profil == Profil::AlxB0 { 8 } else { 16 });
+                assert_eq!(p.preter_rx(BAIL), Err(Erreur::Plein));
+                assert_eq!(p.recevoir(BAIL, rx.index, rx.serie, &[0; 16], &[]), Ok(Rx::Attente));
+                assert_eq!(p.en_vol_ram(), [1, 1]);
+                if profil == Profil::AlxB0 {
+                    assert_eq!(p.cons_alx(BAIL, 1, tx.serie), Ok(1));
+                } else {
+                    let mut dd = tx.octets;
+                    assert_eq!(p.dd_intel(BAIL, tx.index, tx.serie, &dd), Ok(0));
+                    dd[12] = 1;
+                    assert_eq!(p.dd_intel(BAIL, tx.index, tx.serie, &dd), Ok(1));
+                }
+                assert_eq!(p.en_vol_ram(), [0, 1]);
+                let d = retour(profil, if profil == Profil::AlxB0 { 64 } else { 60 });
+                assert_eq!(p.recevoir(ANCIEN, rx.index, rx.serie, &d, &arp(false)), Err(Erreur::Liaison));
+                assert_eq!(p.en_vol_ram(), [0, 1]);
+                assert_eq!(p.recevoir(BAIL, rx.index, rx.serie, &d, &arp(false)), Ok(Rx::Trame(60)));
+                assert_eq!(p.en_vol_ram(), [0, 0]);
+                assert_eq!(p.retirer(BAIL), Ok(Etat::Retire));
+            }
+        }
+
+        #[test]
+        fn desaccord_de_taille_fcs_ou_destination_conserve_le_pret() {
+            for (profil, id) in PROFILS {
+                let avec_fcs = profil == Profil::AlxB0;
+                let n = if avec_fcs { 64 } else { 60 };
+                let mut tiers = arp(false);
+                tiers[5] ^= 1;
+                for (taille, copie) in [(if avec_fcs { 60 } else { 64 }, arp(false)), (n + 1, arp(false)), (n, tiers)] {
+                    let mut p = pret(profil, id);
+                    p.confirmer_oem(BAIL, p.lien).unwrap();
+                    p.preter_rx(BAIL).unwrap();
+                    let d = retour(profil, taille);
+                    assert_eq!(p.recevoir(BAIL, 0, 1, &d, &copie), Err(Erreur::Quarantaine));
+                    assert_eq!(p.en_vol_ram(), [0, 1]);
+                    assert_eq!(p.retirer(BAIL), Ok(Etat::Quarantaine));
+                }
+            }
+        }
     }
 
     fn image(id: u32, pair: u32, distant: u32, resolution: u32) -> Instantane {
@@ -1584,10 +1896,16 @@ mod tests_oem_auto {
         for (profil, id) in PROFILS {
             let cent = if profil == Profil::AlxB0 { 0x6800 } else { 0x43 };
             let lecture = image(id, 0x4141, 0, cent);
-            let mut trame = [0; 60];
-            trame[..6].fill(4);
-            trame[6..12].fill(2);
-            trame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+            #[cfg(not(oem_novanet_ram))]
+            let trame = {
+                let mut trame = [0; 60];
+                trame[..6].fill(4);
+                trame[6..12].fill(2);
+                trame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+                trame
+            };
+            #[cfg(oem_novanet_ram)]
+            let trame = dialogue::arp(true);
             let refuse = |p: &mut Port| {
                 let mut tampon = [0xa5; 60];
                 assert_eq!(p.emettre(BAIL, 0, &trame, &mut tampon), Err(Erreur::Etat));
@@ -1608,6 +1926,8 @@ mod tests_oem_auto {
             let mut p = ouvrir(profil);
             p.soumettre_anneaux(BAIL, |_| true).unwrap();
             p.sonder_automatique(BAIL, id, &lecture).unwrap();
+            #[cfg(oem_novanet_ram)]
+            p.confirmer_oem(BAIL, p.lien).unwrap();
             let mut tampon = [0xa5; 60];
             assert_eq!(p.emettre(BAIL, 0, &trame, &mut tampon).unwrap().serie, 1);
             assert_eq!(tampon, trame);

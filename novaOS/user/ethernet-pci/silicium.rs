@@ -244,3 +244,135 @@ pub fn retour_rx(profil: Profil, index: u8, d: &[u8; 16]) -> Result<Rx, Erreur> 
         },
     )
 }
+
+#[cfg(oem_novanet_ram)]
+pub use novanet::trame_oem;
+
+#[cfg(oem_novanet_ram)]
+pub(super) mod novanet {
+    use super::super::wire::FRAME;
+
+    pub const STATION: [u8; 6] = [0x52, 0x54, 0, 0x12, 0x34, 0x56];
+    pub const PAIR: [u8; 6] = [2, 0x4e, 0x56, 0, 0, 1];
+    const V4: [u8; 4] = [192, 0, 2, 1];
+    const PAIR4: [u8; 4] = [192, 0, 2, 2];
+    const V6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const PAIR6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    const LOCAL: [u8; 16] = [
+        0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0x50, 0x54, 0, 0xff, 0xfe, 0x12, 0x34, 0x56,
+    ];
+    const SERVEUR: [u8; 16] = [0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+    const DHCP6: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2];
+    const SOLLICITE: [u8; 16] = [0xff, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0, 0, 2];
+
+    fn ports(corps: &[u8], tx: bool) -> (u16, u16) {
+        let source = u16::from_be_bytes([corps[0], corps[1]]);
+        let cible = u16::from_be_bytes([corps[2], corps[3]]);
+        if tx { (source, cible) } else { (cible, source) }
+    }
+
+    // Le dialogue privé utilise Discover/Request puis Offer/ACK (option
+    // 53 en tête), et Solicit/Request puis Advertise/Reply. Un identifiant
+    // étranger atteint le contrôle de transaction de NovaNet.
+    fn dhcp4(b: &[u8], tx: bool) -> bool {
+        b.len() >= 244
+            && b[..3] == [if tx { 1 } else { 2 }, 1, 6]
+            && b[28..34] == STATION
+            && b[236..242] == [99, 130, 83, 99, 53, 1]
+            && matches!((tx, b[242]), (true, 1 | 3) | (false, 2 | 5))
+    }
+
+    /// Enveloppe Ethernet sans FCS, déjà bourrée par NovaNet. Le décodeur
+    /// de la pile vérifie en plus en-têtes, sommes et variantes de protocole.
+    /// Les identifiants de transaction restent à la charge du service.
+    pub fn trame_oem(f: &[u8], tx: bool) -> bool {
+        if !(60..=FRAME).contains(&f.len())
+            || f[6..12] != (if tx { STATION } else { PAIR })
+            || (!tx && f[..6] != STATION)
+        {
+            return false;
+        }
+        let unicast = !tx || f[..6] == PAIR;
+        let diffusion = tx && f[..6] == [255; 6];
+        let (source4, cible4) = if tx { (V4, PAIR4) } else { (PAIR4, V4) };
+        let (source6, cible6) = if tx { (V6, PAIR6) } else { (PAIR6, V6) };
+        let (v6, protocole, fin, debut) = match &f[12..14] {
+            [8, 6] => {
+                return f.len() == 60
+                    && f[14..20] == [0, 1, 8, 0, 6, 4]
+                    && f[22..28] == f[6..12]
+                    && f[28..32] == source4
+                    && f[38..42] == cible4
+                    && f[42..] == [0; 18]
+                    && if tx {
+                        diffusion && f[20..22] == [0, 1] && f[32..38] == [0; 6]
+                    } else {
+                        f[20..22] == [0, 2] && f[32..38] == STATION
+                    };
+            }
+            [8, 0] if f[14] == 0x45 && f[20] & !0x40 == 0 && f[21] == 0 && f[22] != 0 => {
+                (false, f[23], 14 + usize::from(u16::from_be_bytes([f[16], f[17]])), 34)
+            }
+            [0x86, 0xdd] if f[14] >> 4 == 6 && f[21] != 0 => {
+                (true, f[20], 54 + usize::from(u16::from_be_bytes([f[18], f[19]])), 54)
+            }
+            _ => return false,
+        };
+        // Toute longueur exclut le bourrage. Huit octets couvrent les champs
+        // minimaux examinés ci-dessous, y compris les deux numéros de port.
+        if fin < debut + 8 || fin.max(60) != f.len() || f[fin..].iter().any(|&v| v != 0) {
+            return false;
+        }
+        let corps = &f[debut..fin];
+        let direct = unicast && if v6 {
+            f[22..38] == source6 && f[38..54] == cible6
+        } else {
+            f[26..30] == source4 && f[30..34] == cible4
+        };
+        match protocole {
+            1 if !v6 => direct && corps[..2] == [if tx { 8 } else { 0 }, 0],
+            58 if v6 && corps[1] == 0 => match (tx, corps[0]) {
+                (true, 128) | (false, 129) => direct,
+                (true, 135) | (false, 136) => {
+                    f[21] == 255 && corps.len() == 32 && corps[8..24] == PAIR6
+                        && if tx {
+                            f[..6] == [0x33, 0x33, 0xff, 0, 0, 2]
+                                && f[22..38] == V6 && f[38..54] == SOLLICITE
+                        } else {
+                            direct
+                        }
+                }
+                _ => false,
+            },
+            6 => {
+                // Seule la station ouvre la connexion. Le moteur de flux
+                // contrôle indépendamment la séquence et les acquittements.
+                direct && corps.len() >= 20 && ports(corps, tx) == (42101, 43100)
+                    && matches!((tx, corps[13]), (true, 0x02) | (false, 0x12) | (_, 0x10 | 0x11))
+            }
+            17 if usize::from(u16::from_be_bytes([corps[4], corps[5]])) == corps.len() => {
+                match ports(corps, tx) {
+                    (42001, 43000) => direct,
+                    (49168, 53) => direct && corps.len() >= 20 && (corps[10] & 0x80 == 0) == tx,
+                    (68, 67) if !v6 && dhcp4(&corps[8..], tx) => {
+                        if tx {
+                            diffusion && f[26..30] == [0; 4] && f[30..34] == [255; 4]
+                        } else {
+                            direct
+                        }
+                    }
+                    (546, 547) if v6 && corps.len() >= 12 => {
+                        if tx {
+                            f[..6] == [0x33, 0x33, 0, 1, 0, 2] && f[22..38] == LOCAL
+                                && f[38..54] == DHCP6 && matches!(corps[8], 1 | 3)
+                        } else {
+                            f[22..38] == SERVEUR && f[38..54] == LOCAL && matches!(corps[8], 2 | 7)
+                        }
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+}
