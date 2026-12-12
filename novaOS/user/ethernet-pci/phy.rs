@@ -418,3 +418,52 @@ mod tests_negociation {
         }
     }
 }
+
+#[cfg(any(oem_auto_ram, feature = "ethernet-oem-auto-ram", test))]
+impl Instantane {
+    /// Profil cuivre automatique du banc OEM. L'identité synthétique et
+    /// les capacités locales sont figées par famille, jamais par scénario.
+    /// La présence de l'annonce du pair ne confère aucun droit d'armement.
+    pub fn automatique(&self, p: Profil, id: u32) -> Option<Lien> {
+        // Ici l'intervalle de garde inclut la première lecture BMSR.
+        // Le contrat historique permet, lui, une coupure plus ancienne.
+        (self.0[2] == 0x24).then_some(())?;
+        self.resolution_oem(p, id)
+    }
+
+    /// Observer un retour éventuel après perte mémorisée. Cette valeur
+    /// n'est pas recevable par l'ouverture automatique de ce bail.
+    #[cfg(any(feature = "ethernet-oem-auto-ram", all(test, oem_auto_ram)))]
+    pub(crate) fn apres_coupure(&self, p: Profil, id: u32) -> Option<Lien> {
+        (self.0[2] == 0).then_some(())?;
+        self.resolution_oem(p, id)
+    }
+
+    fn resolution_oem(&self, p: Profil, id: u32) -> Option<Lien> {
+        let attendu = match p {
+            Profil::I219Tgp => 0x1234_a5bc,
+            Profil::AlxB0 => 0x3456_789b,
+            Profil::I82574L => return None,
+        };
+        let m = &self.0;
+        if id != attendu
+            || m[3] != 0x24
+            || m[12] != 0x24
+            || m[4] != 0x1000
+            || m[5] != 0x01e1
+            || m[7] != 0x0200
+            || m[6] & !0x41e1 != 0
+            || !matches!(m[8], 0 | 0x3800)
+        {
+            return None;
+        }
+        // L'accord Clause 22 vérifie les deux identités et confronte les
+        // annonces à STATUS ou PSSR. Si un mode half est prioritaire, le
+        // refuser sans inventer une résolution full à vitesse inférieure.
+        let lien = self.interpreter(p, id)?;
+        match lien {
+            Lien::Actif { mbits: 10 | 100 | 1_000, duplex: true } => Some(lien),
+            _ => None,
+        }
+    }
+}
