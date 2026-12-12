@@ -562,6 +562,23 @@ mod invite_oem {
                 exiger(offre.envoyer(utile) == Err(BAD_ARGUMENT))?;
             }
             offre.entete.0[4..6].copy_from_slice(&(utile as u16).to_le_bytes());
+            if i == 1 && matches!(cas, 24 | 26 | 28) {
+                // Refus avant le deuxième engagement. Le même descripteur est
+                // présenté de nouveau après retour du lien à l'état initial.
+                exiger(offre.envoyer(utile) == Err(REFUSED))?;
+                if cas == 28 {
+                    exiger(offre.envoyer(utile) == Err(REVOKED))?;
+                    return exiger(Fil::neuf(8, false).envoyer() == Err(REVOKED));
+                }
+                exiger(offre.envoyer(utile) == Err(REFUSED))?;
+                let mut pret = Fil::case(1, true, rang);
+                pret.0[3] = rx.longueur;
+                pret.0[32..48].copy_from_slice(&rx.octets);
+                exiger(pret.envoyer() == Err(REFUSED))?;
+                exiger(Fil::case(2, false, rang).envoyer() == Err(REFUSED))?;
+                exiger(receive_for(config(9), 0).err() == Some(WOULD_BLOCK))?;
+                break;
+            }
             exiger(offre.envoyer(utile)? == 128)?;
             Fil::case(2, false, rang).envoyer()?;
             let mut pret = Fil::case(1, true, rang);
@@ -578,6 +595,11 @@ mod invite_oem {
                         return exiger(Fil::case(4, true, rang).envoyer().is_err());
                     }
                     Fil::case(2, true, rang).envoyer()?;
+                    if cas == 25 {
+                        exiger(receive_for(config(9), TIMEOUT).err() == Some(CANCELLED))?;
+                        exiger(Fil::case(4, true, rang).envoyer() == Err(DENIED))?;
+                        return exiger(Fil::neuf(8, false).envoyer() == Err(DENIED));
+                    }
                     if cas == 13 {
                         unsafe { (&*(0x401000 as *const core::sync::atomic::AtomicU64).add(19)).store(1, core::sync::atomic::Ordering::Release) };
                         loop { call(THREAD_YIELD, 0, 0, 0); }
@@ -732,6 +754,15 @@ mod invite_oem {
         exiger(config(0) == 91)?;
         let alx = config(7) == 1;
         let cas = config(8);
+        if cas == 27 {
+            let mut ancienne = Fil::case(2, true, 1);
+            ancienne.0[8..16].copy_from_slice(&config(12).to_le_bytes());
+            ancienne.0[16..24].copy_from_slice(&config(13).to_le_bytes());
+            exiger(value(call(PORTAL, config(10), ancienne.0.as_mut_ptr() as u64, 128)) == Err(DENIED))?;
+            exiger(ancienne.envoyer() == Err(REVOKED))?;
+            exiger(receive_for(config(11), 0).err() == Some(DENIED))?;
+            exiger(receive_for(config(9), 0).err() == Some(WOULD_BLOCK))?;
+        }
         let mut boot = [0; 16];
         boot[..8].copy_from_slice(&config(5).to_le_bytes());
         boot[8..].copy_from_slice(&config(6).to_le_bytes());
