@@ -69,23 +69,84 @@ impl Mac {
         pages: &[(usize, usize)],
         mut correspond: impl FnMut(u64, usize) -> bool,
     ) -> Option<usize> {
+        // Conserver le rappel historique dès que chaque page est valide.
+        self.verifier_pages(
+            bus,
+            taille,
+            pages,
+            |&p| p,
+            |pci, &(_, va)| correspond(pci, va),
+        )
+    }
+
+    /// Contrôle privé du relais froid sur hôte. Chaque entrée donne le
+    /// décalage dans le BAR, la PA côté CPU et la VA proposée. Confronter
+    /// tout le plan avant le premier rappel, sans parcourir les trous.
+    /// Le gestionnaire reste responsable du titre et de l'admissibilité
+    /// de la translation entre l'adresse PCI et la base physique.
+    #[cfg(all(test, target_os = "macos"))]
+    #[allow(dead_code)]
+    pub(crate) fn vue_cpu(
+        self,
+        bus: u64,
+        physique: u64,
+        taille: usize,
+        pages: &[(usize, u64, usize)],
+        mut correspond: impl FnMut(u64, u64, usize) -> bool,
+    ) -> Option<usize> {
+        if physique == 0 || physique % 4096 != 0 {
+            return None;
+        }
+        physique.checked_add(u64::try_from(taille).ok()?)?;
+        let base = self.verifier_pages(
+            bus,
+            taille,
+            pages,
+            |&(o, _, va)| (o, va),
+            |pci, &(_, pa, _)| {
+                pci.checked_sub(bus).and_then(|o| physique.checked_add(o)) == Some(pa)
+            },
+        )?;
+        for &(o, pa, va) in pages {
+            // Le plan emprunté reste identique entre les deux parcours.
+            let pci = bus.checked_add(u64::try_from(o).ok()?)?;
+            if !correspond(pci, pa, va) {
+                return None;
+            }
+        }
+        Some(base)
+    }
+
+    fn verifier_pages<P>(
+        self,
+        bus: u64,
+        taille: usize,
+        pages: &[P],
+        position: impl Fn(&P) -> (usize, usize),
+        mut verifier: impl FnMut(u64, &P) -> bool,
+    ) -> Option<usize> {
         let attendues = self.pages();
+        let longueur = u64::try_from(taille).ok()?;
         if pages.len() != attendues.len()
             || bus == 0
             || !taille.is_power_of_two()
             || taille < self.minimum()
-            || bus % taille as u64 != 0
+            || bus % longueur != 0
         {
             return None;
         }
-        bus.checked_add(taille as u64)?;
-        let base = pages.first()?.1.checked_sub(attendues[0])?;
+        bus.checked_add(longueur)?;
+        let base = position(pages.first()?).1.checked_sub(attendues[0])?;
         if base == 0 || base % 4096 != 0 {
             return None;
         }
         base.checked_add(taille)?;
-        for (&delta, &(o, va)) in attendues.iter().zip(pages) {
-            if o != delta || va != base + o || o + 4096 > taille || !correspond(bus + o as u64, va)
+        for (&delta, page) in attendues.iter().zip(pages) {
+            let (o, va) = position(page);
+            if o != delta
+                || va != base.checked_add(o)?
+                || o.checked_add(4096)? > taille
+                || !verifier(bus.checked_add(u64::try_from(o).ok()?)?, page)
             {
                 return None;
             }
