@@ -1,0 +1,593 @@
+// SPDX-License-Identifier: MIT
+//! Faux contrôleur xHCI déterministe pour les tests hôte. Il interprète
+//! l'anneau de commandes et l'EP0 à chaque doorbell, écrit les contextes de
+//! sortie et publie des événements, avec injection de fautes.
+#![allow(dead_code)]
+use std::collections::VecDeque;
+use xhci::trb::{self, Trb};
+use xhci::{Dma, Erreur, Materiel};
+
+pub const IOVA0: u64 = 0x4000_0000;
+const ARENE: usize = 1 << 21;
+const CAPLEN: u32 = 0x40;
+const DBOFF: u32 = 0x2000;
+const RTSOFF: u32 = 0x3000;
+const XECP: u32 = 0x1000;
+
+#[derive(Clone)]
+pub struct FauxPeripherique {
+    pub vitesse: u8,
+    pub device: [u8; 18],
+    pub config: Vec<u8>,
+    /// Requête (bRequest, wValue>>8) qui répond Stall.
+    pub stall: Option<(u8, u8)>,
+}
+
+pub fn clavier() -> FauxPeripherique {
+    let device = [18, 1, 0x00, 0x02, 0, 0, 0, 8, 0x27, 0x06, 0x01, 0x00, 0x00, 0x00, 1, 2, 3, 1];
+    let mut config = vec![9, 2, 34, 0, 1, 1, 0, 0xa0, 50];
+    config.extend_from_slice(&[9, 4, 0, 0, 1, 3, 1, 1, 0]);
+    config.extend_from_slice(&[9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0]);
+    config.extend_from_slice(&[7, 5, 0x81, 3, 8, 0, 10]);
+    FauxPeripherique { vitesse: 1, device, config, stall: None }
+}
+
+pub fn stockage() -> FauxPeripherique {
+    let device = [18, 1, 0x00, 0x02, 0, 0, 0, 64, 0x46, 0x04, 0x01, 0x00, 0x00, 0x00, 1, 2, 3, 1];
+    let mut config = vec![9, 2, 32, 0, 1, 1, 0, 0xc0, 50];
+    config.extend_from_slice(&[9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
+    config.extend_from_slice(&[7, 5, 0x81, 2, 0, 2, 0]);
+    config.extend_from_slice(&[7, 5, 0x02, 2, 0, 2, 0]);
+    FauxPeripherique { vitesse: 3, device, config, stall: None }
+}
+
+#[derive(Default, Clone, Copy)]
+struct SlotFaux {
+    actif: bool,
+    port: u8,
+    sortie: u64,
+    deq: u64,
+    ccs: bool,
+    halte: bool,
+    adresse: u8,
+}
+
+#[derive(Default)]
+pub struct Fautes {
+    /// Le reset ne se termine jamais (CNR reste levé).
+    pub reset_bloque: bool,
+    /// Le BIOS détient le contrôleur et le libère après n lectures.
+    pub bios: Option<u32>,
+    /// Publie un événement de commande hors anneau avant chaque complétion.
+    pub evenement_parasite: bool,
+    /// Ignore les doorbells de commande.
+    pub commandes_muettes: bool,
+    /// Slot ID rendu par Enable Slot.
+    pub slot_force: Option<u8>,
+    /// Le contrôleur démarre en marche (R/S = 1).
+    pub en_marche: bool,
+    /// Scratchpads annoncés.
+    pub scratchpad: u32,
+    /// Contextes de 64 octets.
+    pub csz64: bool,
+    /// Pas d'adressage 64 bits.
+    pub sans_ac64: bool,
+    /// Donne au fournisseur DMA des IOVA au-delà de 4 Gio.
+    pub iova_haute: bool,
+    /// Tampon DMA franchissant une frontière de 64 Kio.
+    pub dma_frontiere: bool,
+}
+
+pub struct Faux {
+    pub arene: Vec<u8>,
+    suivant: usize,
+    pub usbcmd: u32,
+    pub usbsts: u32,
+    pub config: u32,
+    pub dcbaap: u64,
+    crcr: u64,
+    cmd_deq: u64,
+    cmd_ccs: bool,
+    erstba: u64,
+    erstsz: u32,
+    pub erdp: u64,
+    ev_idx: usize,
+    ev_cycle: bool,
+    pub portsc: [u32; 8],
+    pub peripheriques: [Option<FauxPeripherique>; 8],
+    slots: [SlotFaux; 17],
+    pub fautes: Fautes,
+    legacy: u32,
+    lectures_legacy: u32,
+    pub temps_us: u64,
+    pub journal: Vec<String>,
+    pub file: VecDeque<Trb>,
+    pub scratch_vus: usize,
+}
+
+impl Faux {
+    pub fn neuf(fautes: Fautes) -> Self {
+        let mut f = Faux {
+            arene: vec![0; ARENE],
+            suivant: 0,
+            usbcmd: 0,
+            usbsts: 1,
+            config: 0,
+            dcbaap: 0,
+            crcr: 0,
+            cmd_deq: 0,
+            cmd_ccs: true,
+            erstba: 0,
+            erstsz: 0,
+            erdp: 0,
+            ev_idx: 0,
+            ev_cycle: true,
+            portsc: [0x2a0; 8],
+            peripheriques: Default::default(),
+            slots: [SlotFaux::default(); 17],
+            legacy: 0,
+            lectures_legacy: 0,
+            temps_us: 0,
+            journal: vec![],
+            file: VecDeque::new(),
+            scratch_vus: 0,
+            fautes,
+        };
+        if f.fautes.en_marche {
+            f.usbcmd = 1;
+            f.usbsts = 0;
+        }
+        if f.fautes.bios.is_some() {
+            f.legacy = 1 << 16;
+        }
+        f
+    }
+
+    /// Branche un périphérique : ports 1–4 USB2, 5–8 USB3.
+    pub fn brancher(&mut self, port: u8, p: FauxPeripherique) {
+        let i = port as usize - 1;
+        let usb3 = port >= 5;
+        let mut v = 0x200 | 1 | 1 << 17 | (p.vitesse as u32) << 10;
+        if usb3 {
+            v |= 2; // PED : liaison établie
+        }
+        self.portsc[i] = v;
+        self.peripheriques[i] = Some(p);
+        self.evenement(Trb::neuf(0, 1 << 24, trb::EV_PORT, 0).avec_port(port));
+    }
+
+    fn p(&self, iova: u64) -> usize {
+        assert!(iova >= IOVA0 && ((iova - IOVA0) as usize) < ARENE, "IOVA hors arène : {iova:#x}");
+        (iova - IOVA0) as usize
+    }
+    pub fn l32(&self, iova: u64) -> u32 {
+        let o = self.p(iova);
+        u32::from_le_bytes(self.arene[o..o + 4].try_into().unwrap())
+    }
+    pub fn e32(&mut self, iova: u64, v: u32) {
+        let o = self.p(iova);
+        self.arene[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    pub fn l64(&self, iova: u64) -> u64 {
+        self.l32(iova) as u64 | (self.l32(iova + 4) as u64) << 32
+    }
+    fn lire_trb(&self, iova: u64) -> Trb {
+        Trb { d: [self.l32(iova), self.l32(iova + 4), self.l32(iova + 8), self.l32(iova + 12)] }
+    }
+    fn ctx(&self) -> u64 {
+        if self.fautes.csz64 { 64 } else { 32 }
+    }
+
+    pub fn evenement(&mut self, t: Trb) {
+        if self.erstsz == 0 || self.usbcmd & 1 == 0 {
+            self.file.push_back(t);
+            return;
+        }
+        let base = self.l64(self.erstba);
+        let n = self.l32(self.erstba + 8) as usize;
+        let a = base + (self.ev_idx * 16) as u64;
+        let d3 = (t.d[3] & !1) | self.ev_cycle as u32;
+        self.e32(a, t.d[0]);
+        self.e32(a + 4, t.d[1]);
+        self.e32(a + 8, t.d[2]);
+        self.e32(a + 12, d3);
+        self.ev_idx += 1;
+        if self.ev_idx == n {
+            self.ev_idx = 0;
+            self.ev_cycle = !self.ev_cycle;
+        }
+        self.usbsts |= 1 << 3;
+    }
+
+    fn completion(&mut self, ptr: u64, cc: u8, slot: u8) {
+        if self.fautes.evenement_parasite {
+            self.evenement(Trb::neuf(IOVA0 + ARENE as u64 - 16, 1 << 24, trb::EV_COMMANDE, 0));
+            self.evenement(Trb::neuf(0x1234_5670, 1 << 24, trb::EV_TRANSFERT, 1 << 24 | 1 << 16));
+        }
+        self.evenement(Trb::neuf(ptr, (cc as u32) << 24, trb::EV_COMMANDE, (slot as u32) << 24));
+    }
+
+    fn sortie(&self, slot: u8) -> u64 {
+        self.l64(self.dcbaap + slot as u64 * 8)
+    }
+
+    fn executer_commandes(&mut self) {
+        if self.fautes.commandes_muettes {
+            return;
+        }
+        for _ in 0..512 {
+            let t = self.lire_trb(self.cmd_deq);
+            if t.cycle() != self.cmd_ccs {
+                return;
+            }
+            let ici = self.cmd_deq;
+            if t.type_() == trb::LINK {
+                self.cmd_deq = t.ptr();
+                if t.d[3] & trb::TC != 0 {
+                    self.cmd_ccs = !self.cmd_ccs;
+                }
+                continue;
+            }
+            self.cmd_deq += 16;
+            self.journal.push(format!("commande {}", t.type_()));
+            self.commande(ici, t);
+        }
+        panic!("anneau de commandes sans fin");
+    }
+
+    fn commande(&mut self, ici: u64, t: Trb) {
+        let c = self.ctx();
+        match t.type_() {
+            trb::NO_OP_CMD => self.completion(ici, 1, 0),
+            trb::ENABLE_SLOT => {
+                let s = self.fautes.slot_force.unwrap_or_else(|| (1..=8).find(|&i| !self.slots[i as usize].actif).unwrap_or(0));
+                if s == 0 {
+                    return self.completion(ici, 9, 0);
+                }
+                if (s as usize) < self.slots.len() {
+                    self.slots[s as usize].actif = true;
+                }
+                self.completion(ici, 1, s)
+            }
+            trb::DISABLE_SLOT => {
+                let s = t.slot();
+                let ok = (s as usize) < self.slots.len() && self.slots[s as usize].actif;
+                if ok {
+                    self.slots[s as usize] = SlotFaux::default();
+                }
+                self.completion(ici, if ok { 1 } else { 11 }, s)
+            }
+            trb::ADDRESS_DEVICE => {
+                let s = t.slot();
+                let e = t.ptr();
+                let add = self.l32(e + 4);
+                let s0 = self.l32(e + c);
+                let s1 = self.l32(e + c + 4);
+                let ep1 = self.l32(e + 2 * c + 4);
+                let deq = self.l64(e + 2 * c + 8);
+                let port = (s1 >> 16) as u8;
+                if add != 0b11 || s0 >> 27 != 1 || (ep1 >> 3) & 7 != 4 || (ep1 >> 1) & 3 != 3 || deq & 1 == 0 {
+                    return self.completion(ici, 17, s);
+                }
+                if port == 0 || port > 8 || self.peripheriques[port as usize - 1].is_none() {
+                    return self.completion(ici, 4, s);
+                }
+                let out = self.sortie(s);
+                let sl = &mut self.slots[s as usize];
+                sl.port = port;
+                sl.sortie = out;
+                sl.deq = deq & !0xf;
+                sl.ccs = true;
+                sl.adresse = s;
+                for k in (0..c).step_by(4) {
+                    let v = self.l32(e + c + k);
+                    self.e32(out + k, v);
+                }
+                for k in (0..c).step_by(4) {
+                    let v = self.l32(e + 2 * c + k);
+                    self.e32(out + c + k, v);
+                }
+                self.e32(out + 12, 2 << 27 | s as u32);
+                let d0 = self.l32(out + c);
+                self.e32(out + c, (d0 & !7) | 1);
+                self.completion(ici, 1, s)
+            }
+            trb::EVALUATE_CONTEXT => {
+                let s = t.slot();
+                let e = t.ptr();
+                if self.l32(e + 4) != 0b10 {
+                    return self.completion(ici, 17, s);
+                }
+                let out = self.slots[s as usize].sortie;
+                let mps = self.l32(e + 2 * c + 4) & 0xffff_0000;
+                let d1 = self.l32(out + c + 4);
+                self.e32(out + c + 4, (d1 & 0xffff) | mps);
+                self.journal.push(format!("mps0 {}", mps >> 16));
+                self.completion(ici, 1, s)
+            }
+            trb::CONFIGURE_ENDPOINT => {
+                let s = t.slot();
+                let e = t.ptr();
+                if self.l32(e) & 3 != 0 || self.l32(e + 4) & 3 != 1 {
+                    return self.completion(ici, 5, s);
+                }
+                let out = self.slots[s as usize].sortie;
+                let d3 = self.l32(out + 12);
+                self.e32(out + 12, (d3 & 0x07ff_ffff) | 3 << 27);
+                self.completion(ici, 1, s)
+            }
+            trb::RESET_ENDPOINT => {
+                let s = t.slot();
+                let sl = &mut self.slots[s as usize];
+                let ok = sl.halte;
+                sl.halte = false;
+                let out = sl.sortie;
+                if ok {
+                    let d0 = self.l32(out + c);
+                    self.e32(out + c, (d0 & !7) | 3);
+                }
+                self.completion(ici, if ok { 1 } else { 19 }, s)
+            }
+            trb::STOP_ENDPOINT => {
+                let s = t.slot();
+                let out = self.slots[s as usize].sortie;
+                let d0 = self.l32(out + c);
+                self.e32(out + c, (d0 & !7) | 3);
+                self.completion(ici, 1, s)
+            }
+            trb::SET_TR_DEQUEUE => {
+                let s = t.slot();
+                let sl = &mut self.slots[s as usize];
+                sl.deq = t.ptr() & !0xf;
+                sl.ccs = t.ptr() & 1 != 0;
+                let out = sl.sortie;
+                let d0 = self.l32(out + c);
+                self.e32(out + c, (d0 & !7) | 1);
+                self.completion(ici, 1, s)
+            }
+            x => panic!("commande inattendue {x}"),
+        }
+    }
+
+    fn ep0(&mut self, s: u8) {
+        if self.slots[s as usize].halte {
+            return;
+        }
+        let mut setup: Option<[u8; 8]> = None;
+        let mut donnees: Option<(u64, u64, u32, bool)> = None;
+        for _ in 0..64 {
+            let sl = self.slots[s as usize];
+            let t = self.lire_trb(sl.deq);
+            if t.cycle() != sl.ccs {
+                return;
+            }
+            let ici = sl.deq;
+            if t.type_() == trb::LINK {
+                self.slots[s as usize].deq = t.ptr();
+                if t.d[3] & trb::TC != 0 {
+                    self.slots[s as usize].ccs = !sl.ccs;
+                }
+                continue;
+            }
+            self.slots[s as usize].deq += 16;
+            match t.type_() {
+                trb::SETUP => {
+                    assert!(t.d[3] & trb::IDT != 0 && t.d[2] & 0x1ffff == 8, "Setup TRB mal formé");
+                    let mut p = [0u8; 8];
+                    p[..4].copy_from_slice(&t.d[0].to_le_bytes());
+                    p[4..].copy_from_slice(&t.d[1].to_le_bytes());
+                    setup = Some(p);
+                }
+                trb::DATA => donnees = Some((ici, t.ptr(), t.d[2] & 0x1ffff, t.d[3] & trb::ISP != 0)),
+                trb::STATUS => {
+                    let p = setup.take().expect("Status sans Setup");
+                    if self.repondre(s, p, donnees.take(), ici) {
+                        return;
+                    }
+                }
+                x => panic!("TRB {x} sur l'EP0"),
+            }
+        }
+    }
+
+    /// Exécute une requête de contrôle ; vrai si l'endpoint s'est arrêté.
+    fn repondre(&mut self, s: u8, p: [u8; 8], d: Option<(u64, u64, u32, bool)>, statut: u64) -> bool {
+        let port = self.slots[s as usize].port;
+        let per = self.peripheriques[port as usize - 1].clone().expect("périphérique");
+        let req = p[1];
+        let haut = p[3];
+        let ev = |cc: u8, ptr: u64, res: u32| Trb::neuf(ptr, (cc as u32) << 24 | res, trb::EV_TRANSFERT, (s as u32) << 24 | 1 << 16);
+        if per.stall == Some((req, haut)) {
+            let ptr = d.map_or(statut, |x| x.0);
+            self.slots[s as usize].halte = true;
+            let out = self.slots[s as usize].sortie;
+            let c = self.ctx();
+            let d0 = self.l32(out + c);
+            self.e32(out + c, (d0 & !7) | 2);
+            self.evenement(ev(6, ptr, 0));
+            return true;
+        }
+        let reponse: Vec<u8> = match (p[0], req, haut) {
+            (0x80, 6, 1) => per.device.to_vec(),
+            (0x80, 6, 2) => per.config.clone(),
+            (0x00, 9, _) => {
+                self.journal.push(format!("SET_CONFIGURATION {}", p[2]));
+                vec![]
+            }
+            _ => panic!("requête inattendue {p:?}"),
+        };
+        if let Some((ici, tampon, l, isp)) = d {
+            let n = reponse.len().min(l as usize);
+            for (i, b) in reponse[..n].iter().enumerate() {
+                let o = self.p(tampon) + i;
+                self.arene[o] = *b;
+            }
+            if (n as u32) < l && isp {
+                self.evenement(ev(13, ici, l - n as u32));
+            }
+        }
+        self.evenement(ev(1, statut, 0));
+        false
+    }
+}
+
+trait AvecPort {
+    fn avec_port(self, p: u8) -> Self;
+}
+impl AvecPort for Trb {
+    fn avec_port(mut self, p: u8) -> Self {
+        self.d[0] = (p as u32) << 24;
+        self
+    }
+}
+
+impl Materiel for Faux {
+    fn lire32(&mut self, off: u32) -> u32 {
+        let op = CAPLEN;
+        match off {
+            0x00 => CAPLEN | 0x0110 << 16,
+            0x04 => 8 | 1 << 8 | 8 << 24,
+            0x08 => {
+                let n = self.fautes.scratchpad;
+                (n & 0x1f) << 27 | ((n >> 5) & 0x1f) << 21 | 1 << 4
+            }
+            0x10 => (!self.fautes.sans_ac64) as u32 | (self.fautes.csz64 as u32) << 2 | (XECP / 4) << 16,
+            0x14 => DBOFF,
+            0x18 => RTSOFF,
+            x if x == XECP => {
+                self.lectures_legacy += 1;
+                if let Some(n) = self.fautes.bios {
+                    if self.legacy & 1 << 24 != 0 && self.lectures_legacy > n {
+                        self.legacy &= !(1 << 16);
+                    }
+                }
+                1 | 4 << 8 | self.legacy
+            }
+            x if x == XECP + 4 => 0,
+            x if x == XECP + 16 => 2 | 8 << 8 | 0x0200 << 16, // USB 2.0, suivant à +8 mots
+            x if x == XECP + 16 + 4 => 0x2042_5355,
+            x if x == XECP + 16 + 8 => 1 | 4 << 8,
+            x if x == XECP + 48 => 2 | 0x0300 << 16,
+            x if x == XECP + 48 + 4 => 0x2042_5355,
+            x if x == XECP + 48 + 8 => 5 | 4 << 8,
+            x if x == op => self.usbcmd,
+            x if x == op + 4 => self.usbsts,
+            x if x == op + 8 => 1,
+            x if x == op + 0x38 => self.config,
+            x if x >= op + 0x400 && x < op + 0x480 && (x - op - 0x400) % 16 == 0 => self.portsc[((x - op - 0x400) / 16) as usize],
+            x if x >= op + 0x400 && x < op + 0x480 => 0,
+            _ => 0,
+        }
+    }
+
+    fn ecrire32(&mut self, off: u32, v: u32) {
+        let op = CAPLEN;
+        let ir = RTSOFF + 0x20;
+        match off {
+            x if x == XECP => self.legacy = (self.legacy & 1 << 16) | (v & 1 << 24),
+            x if x == XECP + 4 => {}
+            x if x == op => {
+                if v & 2 != 0 {
+                    if !self.fautes.reset_bloque {
+                        self.usbcmd = 0;
+                        self.usbsts = 1;
+                        self.config = 0;
+                        self.ev_idx = 0;
+                        self.ev_cycle = true;
+                    } else {
+                        self.usbcmd = 2;
+                        self.usbsts = 1 | 1 << 11;
+                    }
+                    return;
+                }
+                assert!(self.usbsts & 1 << 11 == 0, "écriture USBCMD avec CNR");
+                self.usbcmd = v;
+                if v & 1 != 0 {
+                    self.usbsts &= !1;
+                    while let Some(t) = self.file.pop_front() {
+                        self.evenement(t);
+                    }
+                } else {
+                    self.usbsts |= 1;
+                }
+            }
+            x if x == op + 4 => self.usbsts &= !(v & (1 << 3 | 1 << 4)),
+            x if x == op + 0x18 => {
+                assert!(self.usbcmd & 1 == 0, "CRCR écrit en marche");
+                self.crcr = (self.crcr & !0xffff_ffff) | v as u64;
+            }
+            x if x == op + 0x1c => {
+                self.crcr = (self.crcr & 0xffff_ffff) | (v as u64) << 32;
+                self.cmd_deq = self.crcr & !0x3f;
+                self.cmd_ccs = self.crcr & 1 != 0;
+            }
+            x if x == op + 0x30 => self.dcbaap = (self.dcbaap & !0xffff_ffff) | v as u64,
+            x if x == op + 0x34 => {
+                self.dcbaap = (self.dcbaap & 0xffff_ffff) | (v as u64) << 32;
+                if self.fautes.scratchpad > 0 {
+                    let tab = self.l64(self.dcbaap);
+                    for i in 0..self.fautes.scratchpad as u64 {
+                        let page = self.l64(tab + i * 8);
+                        assert!(page % 4096 == 0 && page != 0, "page scratchpad");
+                        self.scratch_vus += 1;
+                    }
+                }
+            }
+            x if x == op + 0x38 => self.config = v,
+            x if x >= op + 0x400 && x < op + 0x480 && (x - op - 0x400) % 16 == 0 => {
+                let i = ((x - op - 0x400) / 16) as usize;
+                let mut p = self.portsc[i];
+                assert!(v & 2 == 0, "PED écrit à 1 (désactivation involontaire)");
+                p &= !(v & 0x00fe_0000);
+                if v & 1 << 4 != 0 {
+                    assert!(i < 4, "reset USB2 demandé sur un port USB3");
+                    if p & 1 != 0 {
+                        p |= 2 | 1 << 21;
+                        self.evenement(Trb::neuf(0, 1 << 24, trb::EV_PORT, 0).avec_port(i as u8 + 1));
+                    }
+                }
+                self.portsc[i] = p;
+            }
+            x if x == ir => {}
+            x if x == ir + 4 => {}
+            x if x == ir + 8 => self.erstsz = v,
+            x if x == ir + 0x10 => self.erstba = (self.erstba & !0xffff_ffff) | v as u64,
+            x if x == ir + 0x14 => {
+                self.erstba = (self.erstba & 0xffff_ffff) | (v as u64) << 32;
+                assert!(self.erstsz == 1, "ERSTSZ doit précéder ERSTBA");
+            }
+            x if x == ir + 0x18 => self.erdp = (self.erdp & !0xffff_ffff) | v as u64,
+            x if x == ir + 0x1c => self.erdp = (self.erdp & 0xffff_ffff) | (v as u64) << 32,
+            x if x == DBOFF => {
+                assert!(self.usbcmd & 1 != 0, "doorbell contrôleur arrêté");
+                self.executer_commandes()
+            }
+            x if x > DBOFF && x <= DBOFF + 4 * 16 => {
+                assert_eq!(v, 1, "cible de doorbell");
+                self.ep0(((x - DBOFF) / 4) as u8)
+            }
+            _ => panic!("écriture inattendue {off:#x} = {v:#x}"),
+        }
+    }
+
+    fn dma(&mut self, octets: usize, align: usize) -> Result<Dma, Erreur> {
+        let mut o = (self.suivant + align - 1) & !(align - 1);
+        if (o >> 16) != ((o + octets - 1) >> 16) {
+            o = (o + 0xffff) & !0xffff;
+        }
+        if self.fautes.dma_frontiere {
+            o = 0x1_0000 - 32;
+            self.fautes.dma_frontiere = false;
+        }
+        if o + octets > ARENE {
+            return Err(Erreur::Memoire);
+        }
+        self.suivant = o + octets;
+        let iova = if self.fautes.iova_haute { 0x1_0000_0000 } else { IOVA0 } + o as u64;
+        Ok(Dma { iova, ptr: unsafe { self.arene.as_mut_ptr().add(o) }, octets })
+    }
+
+    fn attendre_us(&mut self, us: u32) {
+        self.temps_us += us as u64;
+    }
+}

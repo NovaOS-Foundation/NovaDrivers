@@ -1,0 +1,143 @@
+{
+ "image": "7380e093ffd75bb3c7eabe0ed9265714f1b8083e1e6156fd91bcac4ac5bbaef8",
+ "code": "32807682a9e5c0e2d192ecb6077941d4be8bcfa6b9cd6e60830c3a9f48c0555a",
+ "magasin_original": "8c09b326b45951f539619b4d0f33e5e8fdbafa1cca9b173468f9df7e4a7725e0",
+ "qemu": "QEMU emulator version 11.1.4",
+ "profils": [
+  {
+   "profil": "q1-cle",
+   "arret": 0,
+   "duree_s": 9,
+   "magasin": {
+    "avant": "8c09b326b45951f539619b4d0f33e5e8fdbafa1cca9b173468f9df7e4a7725e0",
+    "apres": "0bd98e3e1fb1831e08f16b405ce37ccd068f96da3af84b2bb30f12dbf13bdf61",
+    "ecarts": [
+     "Boot0000",
+     "Boot0001",
+     "BootOrder",
+     "ConIn",
+     "ConOut",
+     "ErrOut",
+     "Key0000",
+     "Key0001",
+     "Lang",
+     "MTC",
+     "MemoryTypeInformation",
+     "PlatformLang",
+     "Timeout",
+     "VarErrorFlag",
+     "VendorKeysNv",
+     "certdb"
+    ],
+    "bases": {
+     "KEK": "f7b69ebd6b7ea5e08747a80187e97bebc6a6aceb5e82999b637fd6b8b707d5b3",
+     "PK": "469735e2a7d596eef588ccf67214e12fe606d2691571d3e525d77cbe1db056dd",
+     "db": "aae9caa1cc6862699cd06fae9bcd11d8e987e86dd190888bf9eca9b72c1460cb",
+     "dbx": "857a88a42c81314554bbc397ec3ce5f6249db5e27c887d3d476635e12443260f"
+    }
+   },
+   "cle_intacte": true,
+   "verdict": "OK",
+   "verdict_banc": {
+    "verdict": "OK",
+    "connectes": "1",
+    "enumeres": "1",
+    "echecs": "0"
+   },
+   "peripheriques": [
+    [
+     "08/06/50",
+     "SS 5G"
+    ]
+   ],
+   "manquants": [],
+   "lignes": 16
+  },
+  {
+   "profil": "q2-hid",
+   "arret": 0,
+   "duree_s": 10,
+   "magasin": {
+    "avant": "0bd98e3e1fb1831e08f16b405ce37ccd068f96da3af84b2bb30f12dbf13bdf61",
+    "apres": "1fba12414f49ea7cfcacd1e1c08d576633f24bb33bbf699babb74df092be92ce",
+    "ecarts": [
+     "MTC"
+    ],
+    "bases": {
+     "KEK": "f7b69ebd6b7ea5e08747a80187e97bebc6a6aceb5e82999b637fd6b8b707d5b3",
+     "PK": "469735e2a7d596eef588ccf67214e12fe606d2691571d3e525d77cbe1db056dd",
+     "db": "aae9caa1cc6862699cd06fae9bcd11d8e987e86dd190888bf9eca9b72c1460cb",
+     "dbx": "857a88a42c81314554bbc397ec3ce5f6249db5e27c887d3d476635e12443260f"
+    }
+   },
+   "cle_intacte": true,
+   "verdict": "OK",
+   "verdict_banc": {
+    "verdict": "OK",
+    "connectes": "3",
+    "enumeres": "3",
+    "echecs": "0"
+   },
+   "peripheriques": [
+    [
+     "03/00/00",
+     "HS 480M"
+    ],
+    [
+     "03/01/01",
+     "HS 480M"
+    ],
+    [
+     "08/06/50",
+     "SS 5G"
+    ]
+   ],
+   "manquants": [],
+   "lignes": 20
+  },
+  {
+   "profil": "q3-deux-cles",
+   "arret": 0,
+   "duree_s": 10,
+   "magasin": {
+    "avant": "1fba12414f49ea7cfcacd1e1c08d576633f24bb33bbf699babb74df092be92ce",
+    "apres": "b547344ba9b5fb6a5c93c178a05ff67bc7cdf6ac043186c0493ba683fff08ce7",
+    "ecarts": [
+     "MTC"
+    ],
+    "bases": {
+     "KEK": "f7b69ebd6b7ea5e08747a80187e97bebc6a6aceb5e82999b637fd6b8b707d5b3",
+     "PK": "469735e2a7d596eef588ccf67214e12fe606d2691571d3e525d77cbe1db056dd",
+     "db": "aae9caa1cc6862699cd06fae9bcd11d8e987e86dd190888bf9eca9b72c1460cb",
+     "dbx": "857a88a42c81314554bbc397ec3ce5f6249db5e27c887d3d476635e12443260f"
+    }
+   },
+   "cle_intacte": true,
+   "verdict": "OK",
+   "verdict_banc": {
+    "verdict": "OK",
+    "connectes": "2",
+    "enumeres": "2",
+    "echecs": "0"
+   },
+   "peripheriques": [
+    [
+     "08/06/50",
+     "SS 5G"
+    ],
+    [
+     "08/06/50",
+     "SS 5G"
+    ]
+   ],
+   "manquants": [],
+   "lignes": 18
+  }
+ ],
+ "magasin_final": "b547344ba9b5fb6a5c93c178a05ff67bc7cdf6ac043186c0493ba683fff08ce7",
+ "originaux_apres": {
+  "code": true,
+  "archive": true
+ },
+ "verdict": "OK"
+}
