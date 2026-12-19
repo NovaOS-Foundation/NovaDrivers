@@ -1,8 +1,8 @@
-//! USB HID Boot Keyboard, HID 1.11 appendix B. Device state belongs to one lease.
+//! USB HID Boot Keyboard and Boot Mouse, HID 1.11 appendix B. Device state belongs to one lease.
 #[allow(dead_code)]
 #[path = "../../abi/input.rs"]
 pub mod wire;
-pub use wire::{Edge, Event};
+pub use wire::{Edge, Event, Pointer};
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum Error {
@@ -13,9 +13,38 @@ pub enum Error {
     Detached,
 }
 
+/// Boot interface protocols (HID 1.11, 4.3).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Keyboard = 1,
+    Mouse = 2,
+}
+
 /// Walk one complete configuration. Only accept one Boot Keyboard interface with
 /// an unambiguous interrupt IN endpoint. The caller must establish Boot Protocol.
 pub fn discover(bytes: &[u8], interface: u8) -> Result<u8, Error> {
+    walk(bytes, interface, Kind::Keyboard)
+}
+
+/// Same rules for one Boot Mouse interface. Its reports carry at least three bytes.
+pub fn discover_mouse(bytes: &[u8], interface: u8) -> Result<u8, Error> {
+    walk(bytes, interface, Kind::Mouse)
+}
+
+/// Select the Boot device kind declared by this interface. Ambiguity is final.
+pub fn identify(bytes: &[u8], interface: u8) -> Result<(Kind, u8), Error> {
+    match discover(bytes, interface) {
+        Ok(ep) => Ok((Kind::Keyboard, ep)),
+        Err(Error::Ambiguous) => Err(Error::Ambiguous),
+        Err(_) => discover_mouse(bytes, interface).map(|ep| (Kind::Mouse, ep)),
+    }
+}
+
+fn walk(bytes: &[u8], interface: u8, kind: Kind) -> Result<u8, Error> {
+    let min_packet = match kind {
+        Kind::Keyboard => 8,
+        Kind::Mouse => Mouse::REPORT_MIN as u16,
+    };
     if bytes.len() < 9
         || bytes[0..2] != [9, 2]
         || usize::from(u16::from_le_bytes([bytes[2], bytes[3]])) != bytes.len()
@@ -41,7 +70,7 @@ pub fn discover(bytes: &[u8], interface: u8) -> Result<u8, Error> {
                         return Err(Error::Ambiguous);
                     }
                     seen = true;
-                    if d[4..8] != [1, 3, 1, 1] {
+                    if d[4..8] != [1, 3, 1, kind as u8] {
                         return Err(Error::Descriptor);
                     }
                 }
@@ -60,7 +89,7 @@ pub fn discover(bytes: &[u8], interface: u8) -> Result<u8, Error> {
                     || d[2] & 15 == 0
                     || d[3] != 3
                     || d[6] == 0
-                    || (u16::from_le_bytes([d[4], d[5]]) & 0x7ff) < 8
+                    || (u16::from_le_bytes([d[4], d[5]]) & 0x7ff) < min_packet
                 {
                     return Err(Error::Descriptor);
                 }
@@ -161,6 +190,56 @@ impl Keyboard {
             let _ = self.report(&[0; 8], 0, emit);
             self.detached = true;
             self.repeat = None;
+        }
+    }
+}
+
+/// Boot Mouse state for one lease. Appendix B defines buttons 1 to 3 in byte 0
+/// and signed X and Y displacements in bytes 1 and 2. A fourth byte, when the
+/// device sends one, is taken as the wheel. Other bytes and bits 3 to 7 of byte 0
+/// are device-specific and ignored.
+#[derive(Default)]
+pub struct Mouse {
+    buttons: u8,
+    detached: bool,
+}
+impl Mouse {
+    pub const REPORT_MIN: usize = 3;
+    pub const REPORT_MAX: usize = 8;
+
+    pub fn buttons(&self) -> u8 {
+        self.buttons
+    }
+
+    /// Emit at most one event per report: on motion, wheel or a button transition.
+    pub fn report(&mut self, b: &[u8], mut emit: impl FnMut(Pointer)) -> Result<(), Error> {
+        if self.detached {
+            return Err(Error::Detached);
+        }
+        if !(Self::REPORT_MIN..=Self::REPORT_MAX).contains(&b.len()) {
+            return Err(Error::Report);
+        }
+        let p = Pointer {
+            buttons: b[0] & 7,
+            dx: i16::from(b[1] as i8),
+            dy: i16::from(b[2] as i8),
+            wheel: b.get(3).map_or(0, |&w| w as i8),
+        };
+        if p.buttons != self.buttons || p.dx != 0 || p.dy != 0 || p.wheel != 0 {
+            self.buttons = p.buttons;
+            emit(p);
+        }
+        Ok(())
+    }
+
+    /// Release every button still held, once, without motion.
+    pub fn detach(&mut self, mut emit: impl FnMut(Pointer)) {
+        if !self.detached {
+            if self.buttons != 0 {
+                self.buttons = 0;
+                emit(Pointer::default());
+            }
+            self.detached = true;
         }
     }
 }

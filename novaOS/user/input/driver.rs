@@ -9,7 +9,7 @@ mod set2;
 #[allow(dead_code)]
 #[path = "../../abi/terminal.rs"]
 mod tty;
-use hid::{Event, Keyboard};
+use hid::{Event, Keyboard, Kind, Mouse, Pointer};
 use runtime as rt;
 
 // A focused shell may be waiting for a filesystem command. Queue on the same
@@ -36,6 +36,7 @@ fn run_driver() -> rt::Result<()> {
         return Err(rt::DENIED);
     }
     let mut keyboard = None::<Keyboard>;
+    let mut mouse = None::<Mouse>;
     let mut set2 = set2::Set2::default();
     let mut generation = 0u32;
     let hz = rt::config(2);
@@ -52,6 +53,9 @@ fn run_driver() -> rt::Result<()> {
             if error.is_ok() {
                 error = session_record(out, hid::wire::EVENT, &event.encode(g), queued)
             }
+        };
+        let point = |g: u32, p: Pointer| -> rt::Result<()> {
+            session_record(out, hid::wire::POINTER, &p.encode(g), queued)
         };
         let msg = match rt::receive_for(raw, (timeout * hz).div_ceil(1000).clamp(1, 15000)) {
             Ok(m) => m,
@@ -90,10 +94,26 @@ fn run_driver() -> rt::Result<()> {
             }
             let g = u32::from_le_bytes(b[1..5].try_into().unwrap());
             match b[0] {
-                1 if b.len() >= 6 && keyboard.is_none() && g > generation => {
-                    hid::discover(&b[6..], b[5]).map_err(|_| rt::REFUSED)?;
+                1 if b.len() >= 6 && keyboard.is_none() && mouse.is_none() && g > generation => {
+                    match hid::identify(&b[6..], b[5]).map_err(|_| rt::REFUSED)?.0 {
+                        Kind::Keyboard => keyboard = Some(Keyboard::default()),
+                        Kind::Mouse => mouse = Some(Mouse::default()),
+                    }
                     generation = g;
-                    keyboard = Some(Keyboard::default());
+                }
+                2 if g == generation && mouse.is_some() => {
+                    let m = mouse.as_mut().ok_or(rt::REVOKED)?;
+                    let mut sent = Ok(());
+                    m.report(&b[5..], |p| sent = point(g, p))
+                        .map_err(|_| rt::BAD_ARGUMENT)?;
+                    sent?;
+                }
+                3 if g == generation && b.len() == 5 && mouse.is_some() => {
+                    let mut sent = Ok(());
+                    mouse.take().ok_or(rt::REVOKED)?.detach(|p| sent = point(g, p));
+                    sent?;
+                    session_record(out, hid::wire::DETACHED, &g.to_le_bytes(), queued)?;
+                    continue;
                 }
                 2 if g == generation => {
                     let k = keyboard.as_mut().ok_or(rt::REVOKED)?;
