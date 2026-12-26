@@ -1,0 +1,65 @@
+{
+ "verdict": "OK",
+ "qemu": "QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.20)",
+ "image": "28c948abb0a9524982ad7d470bd323a4df4ac8df0e3a153ed96f20f1548f16a2",
+ "code": "ad23261d43116abc3747d59a7837fbf578c9586a8993f4eeba064cd07eccb083",
+ "vars": "5d2ac383371b408398accee7ec27c8c09ea5b74a0de0ceea6513388b15be5d1e",
+ "scenarios": [
+  {
+   "scenario": "q0-lot1",
+   "but": "Lot 1 rejoué au démarrage, puis clé lue en boucle par la seconde incarnation.",
+   "verdict": "OK",
+   "octets": 38772736,
+   "detail": "erreurs=0 hors_anneau=0 orphelins=0 inconnus=0 perdus=0 usbsts=0x8",
+   "duree_s": 10
+  },
+  {
+   "scenario": "q1-claviers",
+   "but": "Épreuve du premier clavier, accord pour le second, retour à zéro après retrait.",
+   "verdict": "OK",
+   "octets": 95199232,
+   "detail": "erreurs=0 hors_anneau=0 orphelins=0 inconnus=0 perdus=0 usbsts=0x8",
+   "duree_s": 12
+  },
+  {
+   "scenario": "q2-code-faux",
+   "but": "Trois codes faux écartent le clavier jusqu'à son prochain branchement.",
+   "verdict": "OK",
+   "octets": 248602624,
+   "detail": "erreurs=0 hors_anneau=0 orphelins=0 inconnus=0 perdus=0 usbsts=0x8",
+   "duree_s": 15
+  },
+  {
+   "scenario": "q3-inconnus",
+   "but": "Appareils non pris en charge : refusés, jamais configurés.",
+   "verdict": "OK",
+   "octets": 338329600,
+   "detail": "erreurs=0 hors_anneau=0 orphelins=0 inconnus=0 perdus=0 usbsts=0x8",
+   "duree_s": 17
+  },
+  {
+   "scenario": "q4-hubs",
+   "but": "Hubs en cascade, transferts derrière eux, retrait de la branche en plein vol.",
+   "verdict": "OK",
+   "octets": 145240064,
+   "detail": "erreurs=0 hors_anneau=0 orphelins=0 inconnus=0 perdus=0 usbsts=0x8",
+   "duree_s": 12
+  },
+  {
+   "scenario": "q5-vagues",
+   "but": "Vingt retraits en plein transfert, sur un et deux supports à la fois.",
+   "verdict": "OK",
+   "octets": 135847936,
+   "detail": "erreurs=0 hors_anneau=0 orphelins=0 inconnus=0 perdus=0 usbsts=0x8",
+   "duree_s": 13
+  },
+  {
+   "scenario": "q6-verrou",
+   "but": "Session verrouillée : rien de nouveau, le clavier admis reste utilisable.",
+   "verdict": "OK",
+   "octets": 84901888,
+   "detail": "erreurs=0 hors_anneau=0 orphelins=0 inconnus=0 perdus=0 usbsts=0x8",
+   "duree_s": 12
+  }
+ ]
+}

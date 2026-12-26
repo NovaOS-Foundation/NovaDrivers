@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT
+//! Politique d'admission des appareils USB, décidée par Théo le 25 décembre
+//! 2026. Tout est refusé par défaut. Un identifiant USB se falsifie : rien
+//! n'est mémorisé d'un branchement à l'autre et VID/PID ne donnent aucun droit.
+use crate::controleur::Peripherique;
+pub use crate::epreuve::{Epreuve, Etape, CHIFFRES, ESSAIS};
+use crate::usb::{self, Interface};
+
+/// Fonction reconnue d'un appareil. Seule l'interface retenue sera ouverte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fonction {
+    Hub,
+    Clavier(Interface),
+    Autre(Interface),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Admettre(Fonction),
+    /// Clavier à accepter depuis un clavier déjà autorisé.
+    Demander(Interface),
+    /// Aucun clavier autorisé : recopier un code affiché à l'écran.
+    Eprouver(Interface),
+    Refuser(&'static str),
+}
+
+/// Ce que la pile sait au moment de juger.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Situation {
+    pub verrouillee: bool,
+    pub clavier_autorise: bool,
+    pub epreuve_en_cours: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Politique {
+    /// Un clavier interne (i8042) est autorisé par construction.
+    pub clavier_interne: bool,
+    /// Autres triplets classe, sous-classe, protocole admis. Vide en v0.26.0.
+    pub admis: &'static [(u8, u8, u8)],
+}
+
+impl Politique {
+    pub const fn ordinaire(clavier_interne: bool) -> Self {
+        Self { clavier_interne, admis: &[] }
+    }
+
+    pub fn juger(&self, p: &Peripherique, s: Situation) -> Verdict {
+        if s.verrouillee {
+            return Verdict::Refuser("session verrouillée");
+        }
+        let l = p.interfaces.liste();
+        let hub = |i: &Interface| i.classe == usb::CLASSE_HUB;
+        if p.device.classe == usb::CLASSE_HUB || l.iter().any(hub) {
+            // Un vrai hub n'a qu'une interface. Un hub qui est aussi autre
+            // chose est refusé en entier.
+            return if p.device.classe == usb::CLASSE_HUB && l.len() == 1 && hub(&l[0]) {
+                Verdict::Admettre(Fonction::Hub)
+            } else {
+                Verdict::Refuser("hub composite")
+            };
+        }
+        // Un appareil qui contient un clavier est jugé comme un clavier, même
+        // si une autre de ses interfaces est admise.
+        let mut claviers = l.iter().filter(|i| i.triplet() == usb::CLAVIER_BOOT);
+        if let Some(c) = claviers.next() {
+            if claviers.next().is_some() {
+                return Verdict::Refuser("plusieurs claviers dans un appareil");
+            }
+            return if self.clavier_interne || s.clavier_autorise || s.epreuve_en_cours {
+                Verdict::Demander(*c)
+            } else {
+                Verdict::Eprouver(*c)
+            };
+        }
+        match l.iter().find(|i| self.admis.contains(&i.triplet())) {
+            Some(i) => Verdict::Admettre(Fonction::Autre(*i)),
+            None => Verdict::Refuser("appareil non pris en charge"),
+        }
+    }
+}

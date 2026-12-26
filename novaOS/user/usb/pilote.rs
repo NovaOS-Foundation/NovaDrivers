@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: MIT
+//! Pilote xHCI hors du noyau : la pile USB dans un processus sans privilège.
+//!
+//! Chaque accès au contrôleur passe par le noyau, qui le refuse s'il n'est pas
+//! dans sa liste. Seules les pages accordées sont partagées avec la carte. Un
+//! refus du noyau termine le pilote : il n'y a rien à rattraper.
+#![no_std]
+#![no_main]
+#[allow(dead_code)]
+#[path = "../../abi/block.rs"]
+mod block;
+#[allow(dead_code)]
+#[path = "fil.rs"]
+mod fil;
+#[allow(dead_code)]
+#[path = "../storage/runtime.rs"]
+mod runtime;
+#[cfg(pilote_hostile)]
+#[path = "hostile.rs"]
+mod hostile;
+
+use fil::*;
+use runtime as rt;
+use xhci::politique::Fonction;
+use xhci::{Avis, Controleur, Dma, Erreur, Materiel, Pile, Politique};
+
+/// Codes de sortie, lus par le noyau.
+const S_REFUS_NOYAU: u64 = 10;
+const S_CONTROLEUR: u64 = 11;
+const S_CONFIG: u64 = 12;
+
+const OCTETS_PAGE: usize = 4096;
+/// Repos entre deux passages sans interruption : le bus est revu même si une
+/// interruption se perd.
+const REPOS_MS: u32 = 50;
+
+#[derive(Clone, Copy)]
+struct Noyau {
+    cle: u64,
+    base: u64,
+    pages: usize,
+    /// Reste de la dernière page, pour les petites structures.
+    libre: usize,
+    iova: u64,
+}
+
+impl Noyau {
+    fn essayer(&self, op: u32, detail: u32, valeur: u64) -> Result<u64, u64> {
+        rt::value(rt::call(block::PORTAL, self.cle, (op as u64) << 32 | detail as u64, valeur))
+    }
+    fn appel(&self, op: u32, detail: u32, valeur: u64) -> u64 {
+        match self.essayer(op, detail, valeur) {
+            Ok(v) => v,
+            // Accès refusé ou carte retirée par le noyau : le pilote s'arrête.
+            Err(_) => rt::exit(S_REFUS_NOYAU),
+        }
+    }
+    fn avis(&self, nature: u8, slot: u8, port: u8, valeur: u64) {
+        self.appel(AVIS, nature as u32 | (slot as u32) << 8 | (port as u32) << 16, valeur);
+    }
+    fn page(&mut self) -> Result<(), Erreur> {
+        if self.pages == PAGES_MAX {
+            return Err(Erreur::Refus("pages épuisées"));
+        }
+        self.iova = self.appel(PAGE, self.pages as u32, 0);
+        self.pages += 1;
+        self.libre = OCTETS_PAGE;
+        Ok(())
+    }
+}
+
+impl Materiel for Noyau {
+    fn lire32(&mut self, off: u32) -> u32 {
+        self.appel(LIRE, off, 0) as u32
+    }
+    fn ecrire32(&mut self, off: u32, v: u32) {
+        self.appel(ECRIRE32, off, v as u64);
+    }
+    fn ecrire64(&mut self, off: u32, v: u64) {
+        self.appel(ECRIRE64, off, v);
+    }
+    /// Découpe des pages entières : aucune structure n'est à cheval sur deux.
+    fn dma(&mut self, octets: usize, align: usize) -> Result<Dma, Erreur> {
+        if octets == 0 || octets > OCTETS_PAGE || !align.is_power_of_two() || align > OCTETS_PAGE {
+            return Err(Erreur::Refus("tampon DMA hors page"));
+        }
+        let mut debut = (OCTETS_PAGE - self.libre).next_multiple_of(align);
+        if self.pages == 0 || debut + octets > OCTETS_PAGE {
+            self.page()?;
+            debut = 0;
+        }
+        self.libre = OCTETS_PAGE - debut - octets;
+        let va = self.base + (self.pages as u64 - 1) * OCTETS_PAGE as u64 + debut as u64;
+        Ok(Dma { iova: self.iova + debut as u64, ptr: va as *mut u8, octets })
+    }
+    fn attendre_us(&mut self, us: u32) {
+        self.appel(PAUSE, 0, us as u64);
+    }
+}
+
+/// Cause d'un défaut, en nombres. Un libellé passe par son empreinte FNV-1a,
+/// à retrouver dans les sources : aucun texte ne sort du pilote.
+fn cause(e: &Erreur) -> u64 {
+    let empreinte = |s: &str| s.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+    let (genre, detail) = match *e {
+        Erreur::Delai(s) => (1, empreinte(s)),
+        Erreur::Controleur(v) => (2, v),
+        Erreur::Completion(c) => (3, c as u32),
+        Erreur::Stall => (4, 0),
+        Erreur::Refus(s) => (5, empreinte(s)),
+        Erreur::Deconnecte => (6, 0),
+        Erreur::Memoire => (7, 0),
+    };
+    (genre << 32) | detail as u64
+}
+
+fn traiter(p: &Pile<Noyau>, a: Avis) -> Result<(), Erreur> {
+    let hw = p.c.hw;
+    let classe = |d: &xhci::Peripherique| {
+        let c = d.interfaces.liste[0].triplet();
+        (c.0 as u64) << 16 | (c.1 as u64) << 8 | c.2 as u64
+    };
+    match a {
+        Avis::Arrivee(x, d, f) => {
+            let f = match f {
+                Fonction::Hub => 1,
+                Fonction::Clavier(_) => 2,
+                Fonction::Autre(_) => 3,
+            };
+            hw.avis(A_ARRIVEE, x.slot(), d.port, f << 24 | classe(&d));
+        }
+        Avis::Demande(x, d) => {
+            hw.avis(A_IDENTITE, x.slot(), d.port, (d.device.vid as u64) << 16 | d.device.pid as u64);
+            hw.avis(A_DEMANDE, x.slot(), d.port, x.date());
+        }
+        // Le noyau décide de tout clavier : la pile n'éprouve rien elle-même.
+        Avis::EpreuveRequise(..) | Avis::Epreuve(..) => return Err(Erreur::Refus("épreuve hors du noyau")),
+        Avis::Refus(q, d, _) => hw.avis(A_REFUS, 0, q.port, classe(&d)),
+        Avis::Echec(q, e) => hw.avis(A_ECHEC, 0, q.port, cause(&e)),
+        Avis::Incident(x, e) => hw.avis(A_INCIDENT, x.slot(), 0, cause(&e)),
+        Avis::Depart(x) => hw.avis(A_DEPART, x.slot(), 0, 0),
+        Avis::Rapport(x, r) | Avis::AJuger(x, r) => {
+            hw.appel(RAPPORT, x.slot() as u32, u64::from_le_bytes(r));
+        }
+    }
+    Ok(())
+}
+
+/// Au plus un départ, une arrivée et un rapport par slot en un pas.
+const FILE: usize = 128;
+
+struct Boite {
+    v: [Option<Avis>; FILE],
+    n: usize,
+    perdu: bool,
+}
+impl Boite {
+    fn poser(&mut self, a: Avis) {
+        if self.n < FILE {
+            self.v[self.n] = Some(a);
+            self.n += 1;
+        } else {
+            self.perdu = true;
+        }
+    }
+}
+
+fn obeir(p: &mut Pile<Noyau>, ordre: u64, b: &mut Boite) -> Result<bool, Erreur> {
+    let hw = p.c.hw;
+    let mut f = |a| b.poser(a);
+    match ordre & 0xff {
+        0 => return Ok(false),
+        O_VERROUILLER => {
+            p.verrouiller(&mut f)?;
+            hw.avis(A_VERROU, 0, 0, 1);
+        }
+        O_DEVERROUILLER => {
+            p.deverrouiller();
+            hw.avis(A_VERROU, 0, 0, 0);
+        }
+        O_ACCEPTER | O_REFUSER | O_EPROUVER => {
+            // Parti ou remplacé depuis la question : rien à faire.
+            let r = match p.appareil((ordre >> 8) as u8, ordre >> 16) {
+                None => Err(Erreur::Deconnecte),
+                Some(a) if ordre & 0xff == O_ACCEPTER => p.admettre(a, &mut f),
+                Some(a) if ordre & 0xff == O_REFUSER => p.refuser(a, &mut f),
+                Some(a) => p.faire_juger(a, &mut f),
+            };
+            hw.avis(A_ACCORD, (ordre >> 8) as u8, 0, r.is_ok() as u64);
+            if let Err(e) = r && e.fatale() {
+                return Err(e);
+            }
+        }
+        O_BILAN => {
+            let a = p.c.anomalies;
+            let m = |x: u32| x.min(0xffff) as u64;
+            hw.avis(A_BILAN, 0, 0, m(a.hors_anneau) | m(a.orphelins) << 16 | m(a.inconnus) << 32 | m(p.c.slots_perdus) << 48);
+        }
+        O_FINIR => {
+            let _ = p.c.arreter();
+            rt::exit(0)
+        }
+        #[cfg(pilote_hostile)]
+        O_HOSTILE => hostile::jouer(p, ordre >> 8),
+        _ => {}
+    }
+    Ok(true)
+}
+
+fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
+    hw.base = hw.appel(BASE, 0, 0);
+    // Accord extérieur : le noyau répond à chaque demande de clavier.
+    let politique = Politique::ordinaire(true);
+    let mut c = Controleur::initialiser(hw)?;
+    c.interruptions()?;
+    c.hw.attendre_us(200_000);
+    let mut p = Pile::neuve(c, politique);
+    p.c.hw.avis(A_PRET, 0, p.c.cap.max_ports, p.c.cap.version as u64);
+    let mut vues = 0;
+    loop {
+        let mut b = Boite { v: [None; FILE], n: 0, perdu: false };
+        let ordre = p.c.hw.appel(ORDRE, 0, 0);
+        let mut actif = obeir(&mut p, ordre, &mut b)?;
+        p.c.acquitter_interruption();
+        p.avancer(&mut |a| b.poser(a))?;
+        for i in 0..b.n {
+            if let Some(a) = b.v[i].take() {
+                actif = true;
+                traiter(&p, a)?;
+            }
+        }
+        if b.perdu {
+            return Err(Erreur::Refus("avis perdus"));
+        }
+        // Une interruption arrivée depuis le dernier compte écourte l'attente.
+        vues = p.c.hw.appel(ATTENDRE, if actif { 0 } else { REPOS_MS }, vues);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn run() -> ! {
+    if rt::config(C_MAGIE) != MAGIE {
+        rt::exit(S_CONFIG)
+    }
+    let hw = Noyau { cle: rt::config(C_CLE), base: 0, pages: 0, libre: 0, iova: 0 };
+    if let Err(e) = vivre(hw) {
+        hw.avis(A_FAUTE, 0, 0, cause(&e));
+    }
+    rt::exit(S_CONTROLEUR)
+}

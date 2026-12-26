@@ -1,0 +1,18 @@
+NVXHCI1 debut version="NovaOS banc xHCI L1 v1" QEMU seulement
+NVXHCI1 pci bdf=00:02.0 id=1b36:000d
+NVXHCI1 bar0=0xc000000000 command=0x0007->0x0007 xhci=1
+NVXHCI1 pool=0x39b2b000 pages=512 tsc_mhz=2305
+NVXHCI1 ebs=1
+NVXHCI1 init us=5595 version=0x0100 slots=16/64 ports=8 intrs=16 csz64=0 ac64=1 scratchpad=0 pagesize=0x1
+NVXHCI1 reprise en_marche=0 bios=0 arret_us=0 reset_us=1000 usbsts=0x0 legacy=0
+NVXHCI1 protocole usb=2.0 ports=5..8
+NVXHCI1 protocole usb=3.0 ports=1..4
+NVXHCI1 noop ok=300/300 us=3753
+NVXHCI1 periph port=1 usb=3 vitesse="SS 5G" slot=1 adresse=1 etat_slot=3 mps0=512 vid=46f4 pid=0001 bcd=0300 classe=08/06/50 us=3312
+NVXHCI1 config port=1 valeur=1 interfaces=1 endpoints=2 octets=44 attributs=0xc0 type="stockage de masse"
+NVXHCI1 periph port=2 usb=3 vitesse="SS 5G" slot=2 adresse=2 etat_slot=3 mps0=512 vid=46f4 pid=0001 bcd=0300 classe=08/06/50 us=207
+NVXHCI1 config port=2 valeur=1 interfaces=1 endpoints=2 octets=44 attributs=0xc0 type="stockage de masse"
+NVXHCI1 anomalies hors_anneau=0 orphelins=0 inconnus=0 usbsts=0x8 changements=0x0
+NVXHCI1 arret=ok
+NVXHCI1 verdict=OK connectes=2 enumeres=2 echecs=0
+NVXHCI1 fin extinction dans 5 s

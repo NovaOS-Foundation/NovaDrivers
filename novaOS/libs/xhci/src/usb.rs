@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: MIT
+//! Requêtes standard USB 2.0 (§9.4) et lecture vérifiée des descripteurs.
+
+pub const GET_DESCRIPTOR: u8 = 6;
+pub const SET_CONFIGURATION: u8 = 9;
+pub const DESC_DEVICE: u8 = 1;
+pub const DESC_CONFIG: u8 = 2;
+pub const DESC_INTERFACE: u8 = 4;
+pub const DESC_ENDPOINT: u8 = 5;
+
+pub fn get_descriptor(type_: u8, index: u8, longueur: u16) -> [u8; 8] {
+    let l = longueur.to_le_bytes();
+    [0x80, GET_DESCRIPTOR, index, type_, 0, 0, l[0], l[1]]
+}
+
+pub fn set_configuration(valeur: u8) -> [u8; 8] {
+    [0x00, SET_CONFIGURATION, valeur, 0, 0, 0, 0, 0]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Device {
+    pub bcd_usb: u16,
+    pub classe: u8,
+    pub sous_classe: u8,
+    pub protocole: u8,
+    pub mps0: u8,
+    pub vid: u16,
+    pub pid: u16,
+    pub bcd_device: u16,
+    pub nb_configurations: u8,
+}
+
+pub fn device(b: &[u8]) -> Option<Device> {
+    if b.len() < 18 || b[0] < 18 || b[1] != DESC_DEVICE {
+        return None;
+    }
+    let u = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    Some(Device {
+        bcd_usb: u(2),
+        classe: b[4],
+        sous_classe: b[5],
+        protocole: b[6],
+        mps0: b[7],
+        vid: u(8),
+        pid: u(10),
+        bcd_device: u(12),
+        nb_configurations: b[17],
+    })
+}
+
+/// Taille de paquet EP0 effective : en SuperSpeed bMaxPacketSize0 est un
+/// exposant (§9.6.1 USB 3.2).
+pub fn mps0_effectif(d: &Device, super_: bool) -> Option<u16> {
+    if super_ {
+        (d.mps0 == 9).then_some(512)
+    } else {
+        matches!(d.mps0, 8 | 16 | 32 | 64).then_some(d.mps0 as u16)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Configuration {
+    pub longueur_totale: u16,
+    pub nb_interfaces: u8,
+    pub valeur: u8,
+    pub attributs: u8,
+    pub puissance: u8,
+    /// Première interface (alternative 0).
+    pub classe_if: u8,
+    pub sous_classe_if: u8,
+    pub protocole_if: u8,
+    pub nb_endpoints: u8,
+}
+
+/// Analyse une configuration complète, en vérifiant chaque longueur.
+pub fn configuration(b: &[u8]) -> Option<Configuration> {
+    if b.len() < 9 || b[0] < 9 || b[1] != DESC_CONFIG {
+        return None;
+    }
+    let total = u16::from_le_bytes([b[2], b[3]]);
+    let mut c = Configuration {
+        longueur_totale: total,
+        nb_interfaces: b[4],
+        valeur: b[5],
+        attributs: b[7],
+        puissance: b[8],
+        ..Default::default()
+    };
+    let fin = (total as usize).min(b.len());
+    let mut o = b[0] as usize;
+    let mut premiere = true;
+    while o + 2 <= fin {
+        let l = b[o] as usize;
+        if l < 2 || o + l > fin {
+            return None;
+        }
+        if b[o + 1] == DESC_INTERFACE && l >= 9 && premiere && b[o + 3] == 0 {
+            c.classe_if = b[o + 5];
+            c.sous_classe_if = b[o + 6];
+            c.protocole_if = b[o + 7];
+            premiere = false;
+        }
+        if b[o + 1] == DESC_ENDPOINT && l >= 7 {
+            c.nb_endpoints += 1;
+        }
+        o += l;
+    }
+    Some(c)
+}
+
+// --- Interfaces et endpoints -------------------------------------------------
+
+pub const MAX_INTERFACES: usize = 4;
+pub const MAX_ENDPOINTS: usize = 4;
+pub const EP_BULK: u8 = 2;
+pub const EP_INTERRUPT: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Endpoint {
+    /// bEndpointAddress : numéro 1 à 15, bit 7 pour IN.
+    pub adresse: u8,
+    /// Type de transfert (bits 1:0 de bmAttributes).
+    pub type_: u8,
+    /// Taille de paquet, sans les bits de transactions supplémentaires.
+    pub mps: u16,
+    /// Transactions supplémentaires (USB 2) ou rafale (USB 3), moins un.
+    pub rafale: u8,
+    pub intervalle: u8,
+}
+impl Endpoint {
+    pub fn entrant(&self) -> bool {
+        self.adresse & 0x80 != 0
+    }
+    /// Device Context Index (§4.5.1), entre 2 et 31.
+    pub fn dci(&self) -> u8 {
+        (self.adresse & 0xf) * 2 + self.entrant() as u8
+    }
+}
+
+/// Interface en alternative 0. Les autres alternatives ne sont jamais choisies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Interface {
+    pub numero: u8,
+    pub classe: u8,
+    pub sous_classe: u8,
+    pub protocole: u8,
+    pub endpoints: [Endpoint; MAX_ENDPOINTS],
+    pub nb: usize,
+}
+impl Interface {
+    pub fn triplet(&self) -> (u8, u8, u8) {
+        (self.classe, self.sous_classe, self.protocole)
+    }
+    pub fn endpoints(&self) -> &[Endpoint] {
+        &self.endpoints[..self.nb]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Interfaces {
+    pub liste: [Interface; MAX_INTERFACES],
+    pub nb: usize,
+}
+impl Interfaces {
+    pub fn liste(&self) -> &[Interface] {
+        &self.liste[..self.nb]
+    }
+}
+
+/// Lit les interfaces d'une configuration complète. Tout ce qui est
+/// incohérent fait refuser l'appareil entier : configuration tronquée,
+/// endpoint sans interface, numéro 0, adresse ou interface en double, type
+/// ou taille interdits à cette vitesse, capacités de NovaOS dépassées.
+pub fn interfaces(b: &[u8], vitesse: u8) -> Option<Interfaces> {
+    use crate::registres::{FULL, HIGH, LOW, SUPER};
+    let c = configuration(b)?;
+    if c.longueur_totale as usize != b.len() {
+        return None;
+    }
+    let mut r = Interfaces::default();
+    let mut courante: Option<usize> = None; // interface en alternative 0
+    let mut vue = false; // une interface, quelle que soit l'alternative
+    let mut adresses = 0u32;
+    let mut o = b[0] as usize;
+    while o < b.len() {
+        // `configuration` a vérifié chaque longueur ; un reste d'un octet non.
+        if o + 2 > b.len() {
+            return None;
+        }
+        let d = &b[o..o + b[o] as usize];
+        match d[1] {
+            DESC_INTERFACE => {
+                if d.len() < 9 {
+                    return None;
+                }
+                vue = true;
+                courante = None;
+                if d[3] == 0 {
+                    if r.nb == MAX_INTERFACES || r.liste().iter().any(|i| i.numero == d[2]) {
+                        return None;
+                    }
+                    r.liste[r.nb] = Interface { numero: d[2], classe: d[5], sous_classe: d[6], protocole: d[7], ..Default::default() };
+                    courante = Some(r.nb);
+                    r.nb += 1;
+                }
+            }
+            DESC_ENDPOINT => {
+                if d.len() < 7 || !vue {
+                    return None;
+                }
+                let Some(i) = courante else {
+                    o += d.len();
+                    continue;
+                };
+                let w = u16::from_le_bytes([d[4], d[5]]);
+                let e = Endpoint { adresse: d[2] & 0x8f, type_: d[3] & 3, mps: w & 0x7ff, rafale: ((w >> 11) & 3) as u8, intervalle: d[6] };
+                let i = &mut r.liste[i];
+                let max = match (e.type_, vitesse) {
+                    (EP_BULK, FULL) => 64,
+                    (EP_BULK, HIGH) => 512,
+                    (EP_BULK, SUPER) => 1024,
+                    (EP_INTERRUPT, LOW) => 8,
+                    (EP_INTERRUPT, FULL) => 64,
+                    (EP_INTERRUPT, HIGH | SUPER) => 1024,
+                    (0, _) | (EP_BULK, _) => return None,
+                    _ => 1024, // isochrone : lu, jamais ouvert
+                };
+                let supplementaires = e.rafale != 0 && !(vitesse == HIGH && e.type_ != EP_BULK && e.rafale != 3);
+                if d[2] & 0x70 != 0
+                    || e.adresse & 0xf == 0
+                    || adresses & 1 << e.dci() != 0
+                    || e.mps == 0
+                    || e.mps > max
+                    || supplementaires
+                    || (e.type_ == EP_INTERRUPT && e.intervalle == 0)
+                    || i.nb == MAX_ENDPOINTS
+                {
+                    return None;
+                }
+                adresses |= 1 << e.dci();
+                i.endpoints[i.nb] = e;
+                i.nb += 1;
+            }
+            // Compagnon SuperSpeed : rafale de l'endpoint qui précède.
+            0x30 if d.len() >= 6 => {
+                if let Some(e) = courante.and_then(|i| {
+                    let i = &mut r.liste[i];
+                    i.endpoints[..i.nb].last_mut()
+                }) {
+                    if d[2] > 15 || vitesse != SUPER {
+                        return None;
+                    }
+                    e.rafale = d[2];
+                }
+            }
+            _ => {}
+        }
+        o += d.len();
+    }
+    (r.nb > 0 && r.nb == c.nb_interfaces as usize).then_some(r)
+}
+
+// --- Hubs (USB 2.0 §11.23 et §11.24, USB 3.2 §10.15 et §10.16) ------------------
+
+pub const CLASSE_HUB: u8 = 9;
+pub const PORT_RESET: u16 = 4;
+pub const PORT_POWER: u16 = 8;
+/// Une Route String n'a que quatre bits par niveau (§8.9 USB 3.2).
+pub const MAX_PORTS_HUB: u8 = 15;
+
+pub fn get_hub_descriptor(ss: bool) -> [u8; 8] {
+    [0xa0, GET_DESCRIPTOR, 0, if ss { 0x2a } else { 0x29 }, 0, 0, 12, 0]
+}
+pub fn set_hub_depth(profondeur: u8) -> [u8; 8] {
+    [0x20, 12, profondeur, 0, 0, 0, 0, 0]
+}
+/// État du hub (port 0) ou d'un port : état puis changements, 16 bits chacun.
+pub fn get_status_hub(port: u8) -> [u8; 8] {
+    [if port == 0 { 0xa0 } else { 0xa3 }, 0, 0, 0, port, 0, 4, 0]
+}
+pub fn port_feature(port: u8, feature: u16, poser: bool) -> [u8; 8] {
+    let f = feature.to_le_bytes();
+    [if port == 0 { 0x20 } else { 0x23 }, if poser { 3 } else { 1 }, f[0], f[1], port, 0, 0, 0]
+}
+/// GET_STATUS de l'appareil : bit 0, alimentation propre.
+pub fn get_status_appareil() -> [u8; 8] {
+    [0x80, 0, 0, 0, 0, 0, 2, 0]
+}
+pub fn clear_halt(adresse: u8) -> [u8; 8] {
+    [0x02, 1, 0, 0, adresse, 0, 0, 0]
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DescripteurHub {
+    pub ports: u8,
+    /// Délai d'alimentation d'un port, en millisecondes.
+    pub delai_ms: u32,
+    /// Temps de réflexion du TT (bits 6:5 de wHubCharacteristics).
+    pub ttt: u8,
+}
+pub fn descripteur_hub(b: &[u8], ss: bool) -> Option<DescripteurHub> {
+    let (type_, min) = if ss { (0x2a, 12) } else { (0x29, 7) };
+    if b.len() < min || (b[0] as usize) < min || b[1] != type_ || b[2] == 0 || b[2] > MAX_PORTS_HUB {
+        return None;
+    }
+    Some(DescripteurHub { ports: b[2], delai_ms: b[5] as u32 * 2, ttt: if ss { 0 } else { (b[3] >> 5) & 3 } })
+}
+
+// --- Clavier Boot (HID 1.11, annexe B) -----------------------------------------
+
+pub const CLAVIER_BOOT: (u8, u8, u8) = (3, 1, 1);
+pub fn set_protocol_boot(interface: u8) -> [u8; 8] {
+    [0x21, 0x0b, 0, 0, interface, 0, 0, 0]
+}
+pub fn set_idle(interface: u8) -> [u8; 8] {
+    [0x21, 0x0a, 0, 0, interface, 0, 0, 0]
+}
+
+pub fn nom_classe(c: u8) -> &'static str {
+    match c {
+        0x01 => "audio",
+        0x02 => "communication",
+        0x03 => "HID",
+        0x07 => "imprimante",
+        0x08 => "stockage de masse",
+        0x09 => "hub",
+        0x0a => "CDC données",
+        0x0e => "vidéo",
+        0xe0 => "sans fil",
+        0xef => "divers",
+        0xff => "propriétaire",
+        _ => "?",
+    }
+}

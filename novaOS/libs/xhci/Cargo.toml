@@ -1,0 +1,18 @@
+[package]
+name = "xhci-noyau"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Cœur xHCI sans allocation : TRB, anneaux, contextes et automates d'initialisation et d'énumération (NovaOS v0.26.0, lot 1)."
+
+[workspace]
+
+[lib]
+name = "xhci"
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.dev]
+overflow-checks = true

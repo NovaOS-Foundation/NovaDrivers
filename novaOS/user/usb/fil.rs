@@ -1,0 +1,69 @@
+// SPDX-License-Identifier: MIT
+//! Demandes du pilote xHCI au noyau, sur le portail matériel privé (PORTAL).
+//!
+//! `appel(PORTAL, cle, operation << 32 | detail, valeur)`. La clé ne vaut que
+//! pour le processus à qui le noyau l'a remise. Aucune adresse physique, aucune
+//! BAR et aucun texte ne traversent ce fil. Partagé avec NovaKernel.
+
+/// Registre à la position `detail` : lecture, écriture de 32 ou 64 bits.
+pub const LIRE: u32 = 1;
+pub const ECRIRE32: u32 = 2;
+pub const ECRIRE64: u32 = 3;
+/// Page de rang `detail`, dans l'ordre. Rend l'adresse vue du contrôleur ; le
+/// pilote la voit à `BASE + rang * 4096`.
+pub const PAGE: u32 = 4;
+pub const BASE: u32 = 5;
+/// Attente d'au moins `valeur` microsecondes, une seconde au plus.
+pub const PAUSE: u32 = 6;
+/// Attend `detail` ms au plus une interruption autre que `valeur`, ou un
+/// ordre. Rend le compte d'interruptions.
+pub const ATTENDRE: u32 = 7;
+/// Prochain ordre du noyau, ou zéro.
+pub const ORDRE: u32 = 8;
+/// Fait à consigner : `detail` = nature | slot << 8 | port << 16.
+pub const AVIS: u32 = 9;
+/// Rapport Boot de huit octets d'un clavier lu (`detail` = slot). Le noyau ne
+/// retient que celui d'un clavier qu'il a lui-même admis ou qu'il éprouve.
+pub const RAPPORT: u32 = 10;
+
+pub const PAGES_MAX: usize = 512;
+pub const ATTENTE_MAX_MS: u32 = 1000;
+
+/// Un ordre = nature | slot << 8 | date << 16. La date, donnée avec la demande,
+/// empêche qu'une décision vise un appareil branché depuis dans le même slot.
+pub const O_VERROUILLER: u64 = 1;
+pub const O_DEVERROUILLER: u64 = 2;
+pub const O_ACCEPTER: u64 = 3;
+pub const O_REFUSER: u64 = 4;
+pub const O_BILAN: u64 = 5;
+pub const O_FINIR: u64 = 6;
+/// Fait lire un clavier bloqué ; le noyau juge ses frappes.
+pub const O_EPROUVER: u64 = 7;
+/// Essais du confinement : le pilote joue un programme hostile, cas au-dessus.
+pub const O_HOSTILE: u64 = 8;
+
+pub const A_PRET: u8 = 1;
+/// `valeur` = fonction << 24 | classe, sous-classe, protocole.
+pub const A_ARRIVEE: u8 = 2;
+/// Clavier bloqué, `valeur` = sa date. Seul le noyau décide de la suite.
+pub const A_DEMANDE: u8 = 3;
+pub const A_REFUS: u8 = 6;
+/// Port ou appareil en défaut, `valeur` = cause : genre << 32 | détail.
+pub const A_ECHEC: u8 = 7;
+pub const A_DEPART: u8 = 8;
+pub const A_VERROU: u8 = 9;
+/// `valeur` = hors anneau, orphelins, inconnus, slots perdus (16 bits chacun).
+pub const A_BILAN: u8 = 10;
+pub const A_ACCORD: u8 = 11;
+/// Dernier fait d'un pilote qui abandonne, `valeur` = cause.
+pub const A_FAUTE: u8 = 12;
+/// Lecture manquée, `valeur` = cause.
+pub const A_INCIDENT: u8 = 13;
+/// Fabricant << 16 | modèle annoncés par un clavier : pour l'écran d'essai, sans
+/// aucun droit attaché, car un appareil annonce ce qu'il veut.
+pub const A_IDENTITE: u8 = 14;
+
+/// Configuration remise au lancement.
+pub const MAGIE: u64 = u64::from_le_bytes(*b"NVUSB260");
+pub const C_MAGIE: usize = 0;
+pub const C_CLE: usize = 1;
