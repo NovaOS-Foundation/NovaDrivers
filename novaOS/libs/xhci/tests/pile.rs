@@ -8,7 +8,7 @@ use xhci::politique::{Etape, Fonction};
 use xhci::registres::*;
 use xhci::{Appareil, Avis, Controleur, Erreur, Pile, Politique};
 
-const STOCKAGE: Politique = Politique { clavier_interne: true, admis: &[(8, 6, 0x50)] };
+const STOCKAGE: Politique = Politique { clavier_interne: true, admis: &[(8, 6, 0x50)], supports: false };
 
 fn pile(f: Faux, p: Politique) -> Pile<Faux> {
     match Controleur::initialiser(f) {
@@ -88,7 +88,7 @@ fn appareils_deja_derriere_un_hub_au_demarrage() {
 fn traducteur_herite_dans_la_branche() {
     let mut f = neuf();
     f.brancher(2, hub(4, HIGH));
-    let mut p = pile(f, Politique { clavier_interne: true, admis: &[] });
+    let mut p = pile(f, Politique { clavier_interne: true, admis: &[], supports: false });
     vivre(&mut p);
     p.c.hw.sur_hub(2, 0, 4, Some(hub(4, FULL)));
     assert_eq!(arrivees(&vivre(&mut p)).len(), 1);

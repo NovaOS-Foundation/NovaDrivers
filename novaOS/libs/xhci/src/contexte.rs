@@ -113,6 +113,12 @@ pub fn endpoint(g: Geometrie, e: &Dma, ep: &crate::usb::Endpoint, vitesse: u8, a
     e.ecrire64(p + 8, anneau | dcs as u64);
     e.ecrire32(p + 16, if int { charge << 16 | charge } else { 3072 });
 }
+/// Contexte d'un endpoint Bulk à flux (§6.2.3) : tableau primaire de quatre
+/// entrées, flux 1 à 3, sans tableau secondaire.
+pub fn endpoint_a_flux(g: Geometrie, e: &Dma, ep: &crate::usb::Endpoint, vitesse: u8, tableau: u64) {
+    endpoint(g, e, ep, vitesse, tableau, false);
+    e.ecrire32(g.e_ep(ep.dci()), 1 << 15 | 1 << 10);
+}
 /// Exposant de l'intervalle en unités de 125 µs (§6.2.3.6).
 pub fn intervalle(b: u8, vitesse: u8) -> u8 {
     use crate::registres::{FULL, LOW};

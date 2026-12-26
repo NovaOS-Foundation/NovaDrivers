@@ -4,7 +4,7 @@
 //! n'est mémorisé d'un branchement à l'autre et VID/PID ne donnent aucun droit.
 use crate::controleur::Peripherique;
 pub use crate::epreuve::{Epreuve, Etape, CHIFFRES, ESSAIS};
-use crate::usb::{self, Interface};
+use crate::usb::{self, Interface, Support};
 
 /// Fonction reconnue d'un appareil. Seule l'interface retenue sera ouverte.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +12,7 @@ pub enum Fonction {
     Hub,
     Clavier(Interface),
     Autre(Interface),
+    Support(Support),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +20,8 @@ pub enum Verdict {
     Admettre(Fonction),
     /// Clavier à accepter depuis un clavier déjà autorisé.
     Demander(Interface),
+    /// Clé ou disque, à accepter de même. Jamais ouvert de lui-même.
+    DemanderSupport(Support),
     /// Aucun clavier autorisé : recopier un code affiché à l'écran.
     Eprouver(Interface),
     Refuser(&'static str),
@@ -38,11 +41,13 @@ pub struct Politique {
     pub clavier_interne: bool,
     /// Autres triplets classe, sous-classe, protocole admis. Vide en v0.26.0.
     pub admis: &'static [(u8, u8, u8)],
+    /// Clés et disques proposés à l'utilisateur ; refusés sinon.
+    pub supports: bool,
 }
 
 impl Politique {
     pub const fn ordinaire(clavier_interne: bool) -> Self {
-        Self { clavier_interne, admis: &[] }
+        Self { clavier_interne, admis: &[], supports: false }
     }
 
     pub fn juger(&self, p: &Peripherique, s: Situation) -> Verdict {
@@ -75,6 +80,14 @@ impl Politique {
         }
         match l.iter().find(|i| self.admis.contains(&i.triplet())) {
             Some(i) => Verdict::Admettre(Fonction::Autre(*i)),
+            None if self.supports && l.iter().any(|i| i.classe == usb::CLASSE_STOCKAGE) => {
+                // Une clé qui est aussi autre chose est refusée en entier. UAS
+                // d'abord, comme la norme le demande quand il est offert.
+                match p.uas.or(l[0].bot()) {
+                    Some(s) if l.len() == 1 => Verdict::DemanderSupport(s),
+                    _ => Verdict::Refuser("support composite ou incohérent"),
+                }
+            }
             None => Verdict::Refuser("appareil non pris en charge"),
         }
     }

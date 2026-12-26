@@ -298,3 +298,56 @@ Première image, 26 décembre 2026, Dynabook et MSI : contrôleur pris, clavier 
 Deuxième image, même jour, MSI : code accepté sur le même port 8, texte saisi, aucune lecture manquée.
 
 Point ouvert : lors du premier essai du MSI, le code recopié sur ce port n’avait pas été pris. Le défaut ne s’est pas reproduit et sa cause reste inconnue. En cas de retour, relever à l’écran le nombre de chiffres reçus et les lectures manquées (§11).
+
+## 13. Version 0.26.1 : clés et disques
+
+### 13.1 Usage
+
+Un seul usage : écrire le journal du démarrage dans la partition NOVALOGS de la clé qui a démarré le PC. Aucun autre fichier n’est lu ni montré, aucun système de fichiers n’est monté.
+
+1. Une clé ou un disque branché reste bloqué. L’écran pose la question avec le port.
+2. `Ctrl+O`, depuis un clavier autorisé, vaut **un** dépôt. Il n’y a pas de code pour une clé : sans clavier autorisé, elle reste fermée.
+3. Le pilote ouvre le support, contrôle son identité, écrit, vide le cache, relit, puis referme. Un nouveau dépôt demande un nouveau branchement et un nouvel accord.
+
+L’image de la clé vient de `boot/novalogs/cle.py` (NovaOS) : table GPT, partition de démarrage et partition FAT32 NOVALOGS au format 6C, huit emplacements BOOT0001 à BOOT0008 de fichiers préalloués.
+
+### 13.2 Code
+
+| Fichier | Rôle |
+|---|---|
+| `libs/xhci/src/stockage/bot.rs` | Transport BOT : une commande, ses données, son état |
+| `libs/xhci/src/stockage/uas.rs` | Transport UAS : sans flux en USB 2, avec le flux 1 en USB 3 |
+| `libs/xhci/src/stockage/scsi.rs` | Identification, capacité, lecture, écriture, vidage |
+| `libs/xhci/src/stockage/novalogs.rs` | Lecture stricte de la GPT, de la FAT32 et des emplacements |
+| `libs/xhci/src/stockage/depot.rs` | Seule fonction qui écrit |
+| `user/usb/support.rs` | Lien avec les tuyaux USB, délais, bilan au noyau |
+| `hardware/usb/admission.rs`, `journal.rs` (NovaKernel) | Accord, journal gardé en mémoire |
+
+Un appareil qui propose BOT et UAS est ouvert en UAS. Une seule commande est en vol, avec une étiquette neuve à chaque fois.
+
+### 13.3 Défense
+
+| Menace | Réponse | Essai |
+|---|---|---|
+| Écriture sur un autre disque | L’identité GPT doit être celle du disque de démarrage, donnée par le chargeur | s4 |
+| Écriture hors de NOVALOGS | Secteurs relus dans la FAT, contrôlés contre les bornes de la partition | toutes les images comparées secteur par secteur |
+| Effacement d’un ancien journal | Seul un emplacement entièrement vierge est écrit | s5 |
+| Capacité mensongère, taille ou état faux, réponse courte ou trop longue | Appareil abandonné, sans nouvel essai | m1 à m3, u2 |
+| Contenu qui change entre deux lectures | Tout est relu avant le sceau et la table est contrôlée à nouveau | m2 |
+| Clé qui est aussi un clavier | Refus de l’appareil entier | m4 |
+| Appareil muet ou très lent | Délai de 10 s par transfert, 180 s par dépôt ; les claviers restent servis | m5 |
+| Retrait pendant l’écriture | Emplacement incomplet, sans sceau ; aucune écriture rejouée | s6, u1 |
+| Pilote qui demande le journal sans accord | Refus, pilote arrêté | h11 |
+
+### 13.4 Limites
+
+- **Un pilote pris en main commande sa propre carte.** Il pourrait écrire ailleurs sur une clé branchée. Le noyau borne sa mémoire et lui refuse le journal, mais ne contrôle pas les secteurs.
+- L’accord porte sur un port, pas sur une clé reconnue : l’écran ne montre pas de nom, qu’un appareil pourrait inventer.
+- L’identité GPT distingue les clés mais n’est pas un secret. Une copie exacte de la clé de démarrage passe pour elle.
+- Le journal est limité à 64 Kio ; la suite est coupée. Il contient des adresses de cartes et n’est pas chiffré.
+- Secteurs de 512 octets seulement. Un appareil composite est refusé.
+- Les huit emplacements pris, il faut réécrire l’image de la clé.
+
+### 13.5 Essai sur PC
+
+26 décembre 2026, une même clé de 8 Go sur le MSI puis le Dynabook, en BOT : journal déposé dans BOOT0001 puis BOOT0002, relu sous macOS, empreintes justes, six autres emplacements vierges. Cette clé refuse `SYNCHRONIZE CACHE` : l’écran l’annonce et le bilan porte `vidage=0`. UAS et retrait pendant l’écriture n’ont pas été essayés sur PC.

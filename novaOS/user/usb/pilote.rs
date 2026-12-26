@@ -15,6 +15,8 @@ mod fil;
 #[allow(dead_code)]
 #[path = "../storage/runtime.rs"]
 mod runtime;
+#[path = "support.rs"]
+mod support;
 #[cfg(pilote_hostile)]
 #[path = "hostile.rs"]
 mod hostile;
@@ -22,7 +24,8 @@ mod hostile;
 use fil::*;
 use runtime as rt;
 use xhci::politique::Fonction;
-use xhci::{Avis, Controleur, Dma, Erreur, Materiel, Pile, Politique};
+use xhci::stockage::Motif;
+use xhci::{Appareil, Avis, Controleur, Dma, Erreur, Materiel, Pile, Politique};
 
 /// Codes de sortie, lus par le noyau.
 const S_REFUS_NOYAU: u64 = 10;
@@ -114,8 +117,7 @@ fn cause(e: &Erreur) -> u64 {
     (genre << 32) | detail as u64
 }
 
-fn traiter(p: &Pile<Noyau>, a: Avis) -> Result<(), Erreur> {
-    let hw = p.c.hw;
+fn traiter(hw: Noyau, a: Avis) -> Result<(), Erreur> {
     let classe = |d: &xhci::Peripherique| {
         let c = d.interfaces.liste[0].triplet();
         (c.0 as u64) << 16 | (c.1 as u64) << 8 | c.2 as u64
@@ -126,6 +128,7 @@ fn traiter(p: &Pile<Noyau>, a: Avis) -> Result<(), Erreur> {
                 Fonction::Hub => 1,
                 Fonction::Clavier(_) => 2,
                 Fonction::Autre(_) => 3,
+                Fonction::Support(s) => 3 + s.uas as u64,
             };
             hw.avis(A_ARRIVEE, x.slot(), d.port, f << 24 | classe(&d));
         }
@@ -133,6 +136,7 @@ fn traiter(p: &Pile<Noyau>, a: Avis) -> Result<(), Erreur> {
             hw.avis(A_IDENTITE, x.slot(), d.port, (d.device.vid as u64) << 16 | d.device.pid as u64);
             hw.avis(A_DEMANDE, x.slot(), d.port, x.date());
         }
+        Avis::DemandeSupport(x, d) => hw.avis(A_DEMANDE_SUPPORT, x.slot(), d.port, x.date()),
         // Le noyau décide de tout clavier : la pile n'éprouve rien elle-même.
         Avis::EpreuveRequise(..) | Avis::Epreuve(..) => return Err(Erreur::Refus("épreuve hors du noyau")),
         Avis::Refus(q, d, _) => hw.avis(A_REFUS, 0, q.port, classe(&d)),
@@ -187,6 +191,10 @@ fn obeir(p: &mut Pile<Noyau>, ordre: u64, b: &mut Boite) -> Result<bool, Erreur>
                 Some(a) => p.faire_juger(a, &mut f),
             };
             hw.avis(A_ACCORD, (ordre >> 8) as u8, 0, r.is_ok() as u64);
+            if r.is_err() {
+                // Sans effet si l'accord visait un clavier.
+                support::conclure(hw, (ordre >> 8) as u8, Err(Motif::Interface));
+            }
             if let Err(e) = r && e.fatale() {
                 return Err(e);
             }
@@ -207,33 +215,55 @@ fn obeir(p: &mut Pile<Noyau>, ordre: u64, b: &mut Boite) -> Result<bool, Erreur>
     Ok(true)
 }
 
-fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
-    hw.base = hw.appel(BASE, 0, 0);
-    // Accord extérieur : le noyau répond à chaque demande de clavier.
-    let politique = Politique::ordinaire(true);
-    let mut c = Controleur::initialiser(hw)?;
-    c.interruptions()?;
-    c.hw.attendre_us(200_000);
-    let mut p = Pile::neuve(c, politique);
-    p.c.hw.avis(A_PRET, 0, p.c.cap.max_ports, p.c.cap.version as u64);
-    let mut vues = 0;
-    loop {
+/// Pile en marche et support que l'utilisateur vient d'ouvrir.
+struct Service {
+    p: Pile<Noyau>,
+    vues: u64,
+    ouvert: Option<(Appareil, xhci::usb::Support)>,
+}
+
+impl Service {
+    /// Un pas : ordre du noyau, bus, avis, puis repos si rien n'a bougé. Un
+    /// dépôt en cours l'appelle aussi : les claviers restent servis.
+    fn pas(&mut self, repos_ms: u32) -> Result<(), Erreur> {
+        let hw = self.p.c.hw;
+        let p = &mut self.p;
         let mut b = Boite { v: [None; FILE], n: 0, perdu: false };
-        let ordre = p.c.hw.appel(ORDRE, 0, 0);
-        let mut actif = obeir(&mut p, ordre, &mut b)?;
+        let ordre = hw.appel(ORDRE, 0, 0);
+        let mut actif = obeir(p, ordre, &mut b)?;
         p.c.acquitter_interruption();
         p.avancer(&mut |a| b.poser(a))?;
-        for i in 0..b.n {
-            if let Some(a) = b.v[i].take() {
-                actif = true;
-                traiter(&p, a)?;
+        for a in b.v[..b.n].iter().flatten() {
+            actif = true;
+            if let Avis::Arrivee(x, _, Fonction::Support(i)) = a {
+                // Le noyau n'en ouvre qu'un à la fois.
+                self.ouvert = Some((*x, *i));
             }
+            traiter(hw, *a)?;
         }
         if b.perdu {
             return Err(Erreur::Refus("avis perdus"));
         }
         // Une interruption arrivée depuis le dernier compte écourte l'attente.
-        vues = p.c.hw.appel(ATTENDRE, if actif { 0 } else { REPOS_MS }, vues);
+        self.vues = hw.appel(ATTENDRE, if actif { 0 } else { repos_ms }, self.vues);
+        Ok(())
+    }
+}
+
+fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
+    hw.base = hw.appel(BASE, 0, 0);
+    // Accord extérieur : le noyau répond à chaque demande de clavier.
+    let politique = Politique { supports: true, ..Politique::ordinaire(true) };
+    let mut c = Controleur::initialiser(hw)?;
+    c.interruptions()?;
+    c.hw.attendre_us(200_000);
+    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None };
+    hw.avis(A_PRET, 0, s.p.c.cap.max_ports, s.p.c.cap.version as u64);
+    loop {
+        s.pas(REPOS_MS)?;
+        if let Some((a, i)) = s.ouvert.take() {
+            support::journaliser(&mut s, a, i)?;
+        }
     }
 }
 

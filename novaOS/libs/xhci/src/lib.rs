@@ -20,6 +20,7 @@ pub mod memoire;
 pub mod pile;
 pub mod politique;
 pub mod registres;
+pub mod stockage;
 pub mod trb;
 pub mod usb;
 

@@ -11,7 +11,7 @@ use xhci::usb::nom_classe;
 use xhci::{Appareil, Avis, Controleur, Erreur, Materiel, Pile, Politique};
 
 /// Le stockage n'est admis que par ce banc, pour exercer les transferts Bulk.
-const POLITIQUE: Politique = Politique { clavier_interne: false, admis: &[(8, 6, 0x50)] };
+const POLITIQUE: Politique = Politique { clavier_interne: false, admis: &[(8, 6, 0x50)], supports: false };
 const BLOC: usize = 4096;
 const MAX_SUPPORTS: usize = 4;
 const DUREE_MAX_S: u64 = 600;

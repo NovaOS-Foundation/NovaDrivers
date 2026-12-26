@@ -39,6 +39,8 @@ const D_COMMANDE: u32 = 1_000_000;
 const D_PORT: u32 = 500_000;
 const D_CONTROLE: u32 = 5_000_000;
 const PAS: u32 = 10;
+/// Tableau primaire de quatre flux de seize octets.
+const FLUX_OCTETS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Protocole {
@@ -61,6 +63,8 @@ pub struct Capacites {
     pub erst_max: u8,
     pub ac64: bool,
     pub csz64: bool,
+    /// Tableaux de quatre flux au moins (MaxPSASize, §5.3.6).
+    pub flux: bool,
     pub pagesize: u32,
     pub dboff: u32,
     pub rtsoff: u32,
@@ -134,6 +138,8 @@ struct Ep {
     anneau: Producteur,
     tampon: Dma,
     etat: EtatEp,
+    /// Un seul flux, le premier : une commande à la fois.
+    a_flux: bool,
 }
 
 struct Slot {
@@ -181,6 +187,8 @@ pub struct Peripherique {
     pub device: usb::Device,
     pub config: usb::Configuration,
     pub interfaces: usb::Interfaces,
+    /// Alternative UAS utilisable sur ce contrôleur.
+    pub uas: Option<usb::Support>,
     /// Octets de configuration effectivement lus.
     pub lus_config: u16,
 }
@@ -239,6 +247,7 @@ fn lire_capacites<H: Materiel>(hw: &mut H) -> Result<Capacites, Erreur> {
         erst_max: ((hcs2 >> 4) & 0xf) as u8,
         ac64: hcc1 & 1 != 0,
         csz64: hcc1 & (1 << 2) != 0,
+        flux: hcc1 >> 12 & 0xf != 0,
         dboff: hw.lire32(DBOFF) & !3,
         rtsoff: hw.lire32(RTSOFF) & !0x1f,
         ..Default::default()
@@ -852,6 +861,7 @@ impl<H: Materiel> Controleur<H> {
         // L'appareil peut répondre autre chose la seconde fois : seule la
         // réponse complète, relue ici, fait foi.
         let interfaces = usb::interfaces(&c[..n], vitesse).ok_or(Erreur::Refus("interfaces ou endpoints incohérents"))?;
+        let uas = usb::uas(&c[..n], vitesse).filter(|_| vitesse != SUPER || self.cap.flux);
         if config.valeur == 0 {
             return Err(Erreur::Refus("bConfigurationValue nul"));
         }
@@ -866,6 +876,7 @@ impl<H: Materiel> Controleur<H> {
             device,
             config,
             interfaces,
+            uas,
             lus_config: n as u16,
         })
     }
@@ -881,6 +892,10 @@ impl<H: Materiel> Controleur<H> {
         contexte::reprendre_slot(self.g, &entree, &sortie, 0, 1);
         self.commande_ok(Trb::configure_endpoint(entree.iova, slot))?;
         self.controle(slot, usb::set_configuration(valeur), &mut []).map(|_| ())
+    }
+
+    pub fn choisir_alternative(&mut self, slot: u8, interface: u8, alternative: u8) -> Result<(), Erreur> {
+        self.controle(slot, usb::set_interface(interface, alternative), &mut []).map(|_| ())
     }
 
     /// Déclare le slot comme hub auprès du contrôleur.
@@ -905,19 +920,32 @@ impl<H: Materiel> Controleur<H> {
         }
         let vitesse = sl.place.vitesse;
         let place = sl.eps.iter().position(|e| e.is_none()).ok_or(Erreur::Refus("trop d'endpoints"))?;
+        let a_flux = desc.flux != 0 && self.cap.flux;
         let (mem, tampon) = match self.cadres_ep.prendre() {
             Some(c) => c,
-            None => (self.dma(TRB_PAR_SEGMENT * 16, 64)?, self.dma(TAMPON_EP, 4096)?),
+            None => {
+                let page = self.dma(TRB_PAR_SEGMENT * 16, 4096)?;
+                (Dma { octets: page.octets - FLUX_OCTETS, ..page }, self.dma(TAMPON_EP, 4096)?)
+            }
         };
         let anneau = Producteur::sur(mem);
         tampon.effacer();
         contexte::reprendre_slot(self.g, &entree, &sortie, 1 << dci, dci.max((sortie.lire32(0) >> 27) as u8));
         let (deq, dcs) = anneau.reprise();
-        contexte::endpoint(self.g, &entree, desc, vitesse, deq, dcs);
+        if a_flux {
+            // Tableau des flux, dans la page de l'anneau et après lui.
+            // Sûreté : ces octets ont été retirés à l'anneau de la même page.
+            let t = Dma { iova: mem.iova + mem.octets as u64, ptr: unsafe { mem.ptr.add(mem.octets) }, octets: FLUX_OCTETS };
+            t.effacer();
+            t.ecrire64(16, deq | 1 << 1 | dcs as u64);
+            contexte::endpoint_a_flux(self.g, &entree, desc, vitesse, t.iova);
+        } else {
+            contexte::endpoint(self.g, &entree, desc, vitesse, deq, dcs);
+        }
         // Inscrit avant la commande : quelle qu'en soit l'issue, la mémoire
         // suit désormais le sort du slot.
         if let Some(sl) = self.slots[slot as usize].as_mut() {
-            sl.eps[place] = Some(Ep { desc: *desc, anneau, tampon, etat: EtatEp::Libre });
+            sl.eps[place] = Some(Ep { desc: *desc, anneau, tampon, etat: EtatEp::Libre, a_flux });
         }
         self.hw.barriere();
         self.commande_ok(Trb::configure_endpoint(entree.iova, slot)).map(|_| ())
@@ -946,7 +974,8 @@ impl<H: Materiel> Controleur<H> {
         let s = self.slots[slot as usize].as_mut().and_then(|s| s.ep(dci)).ok_or(Erreur::Refus("endpoint fermé"))?;
         let trb = s.anneau.pousser(&mut self.hw, t);
         s.etat = EtatEp::EnVol(trb, longueur as u32);
-        self.hw.ecrire32(self.db + 4 * slot as u32, dci as u32);
+        let flux = (s.a_flux as u32) << 16;
+        self.hw.ecrire32(self.db + 4 * slot as u32, dci as u32 | flux);
         Ok(())
     }
     pub fn recevoir(&mut self, slot: u8, dci: u8, longueur: usize) -> Result<(), Erreur> {
@@ -990,6 +1019,10 @@ impl<H: Materiel> Controleur<H> {
     /// retour. `rearmer` efface aussi l'arrêt côté appareil.
     pub fn relancer(&mut self, slot: u8, dci: u8, rearmer: bool) -> Result<(), Erreur> {
         let (_, sortie) = self.contextes(slot)?;
+        if self.ep(slot, dci)?.a_flux {
+            // Un support UAS dont un transfert échoue est retiré, jamais repris.
+            return Err(Erreur::Refus("endpoint à flux arrêté"));
+        }
         let adresse = self.ep(slot, dci)?.desc.adresse;
         // Trois tours : l'endpoint peut s'arrêter seul entre lecture et commande.
         for _ in 0..3 {

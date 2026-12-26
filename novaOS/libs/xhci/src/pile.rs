@@ -9,7 +9,7 @@ use crate::controleur::{Controleur, Peripherique, Place, MAX_SLOTS};
 use crate::memoire::Materiel;
 use crate::politique::{Epreuve, Etape, Fonction, Politique, Situation, Verdict, CHIFFRES};
 use crate::registres::*;
-use crate::usb::{self, Interface};
+use crate::usb::{self, Interface, Support};
 use crate::Erreur;
 
 pub const MAX_HUBS: usize = 8;
@@ -52,6 +52,8 @@ pub enum Avis {
     Arrivee(Appareil, Peripherique, Fonction),
     /// Clavier bloqué, à accepter depuis un clavier déjà autorisé.
     Demande(Appareil, Peripherique),
+    /// Clé ou disque bloqué, à accepter de la même façon.
+    DemandeSupport(Appareil, Peripherique),
     /// Premier clavier : tirer un code, l'afficher, puis [`Pile::eprouver`].
     EpreuveRequise(Appareil, Peripherique),
     /// Résultat d'un code recopié.
@@ -73,6 +75,7 @@ pub enum Avis {
 enum Etat {
     /// Adressé, non configuré.
     Attente(Interface),
+    AttenteSupport(Support),
     AttenteEpreuve(Interface),
     Epreuve(Interface, Epreuve),
     /// Lu, mais jugé par l'appelant.
@@ -204,7 +207,7 @@ impl<H: Materiel> Pile<H> {
 
     // --- Décisions ------------------------------------------------------------
 
-    /// Accepte un clavier en attente. L'accord doit venir d'un clavier qui
+    /// Accepte un clavier ou un support en attente. L'accord doit venir d'un clavier qui
     /// est lui-même autorisé et présent.
     pub fn accepter(&mut self, a: Appareil, accord: Accord, f: Sortie) -> Result<(), Erreur> {
         if self.verrouillee {
@@ -218,12 +221,33 @@ impl<H: Materiel> Pile<H> {
             return Err(Erreur::Refus("accord sans clavier autorisé"));
         }
         let m = *self.membre(a)?;
-        let Etat::Attente(i) = m.etat else {
-            return Err(Erreur::Refus("aucune demande en attente"));
+        let i = match m.etat {
+            Etat::Attente(i) => i,
+            Etat::AttenteSupport(i) => return self.ouvrir_support(a, &m.desc, i, f),
+            _ => return Err(Erreur::Refus("aucune demande en attente")),
         };
         self.activer_clavier(a, &i, f)?;
         self.poser_etat(a.slot, Etat::Actif(Fonction::Clavier(i)));
         f(Avis::Arrivee(a, m.desc, Fonction::Clavier(i)));
+        Ok(())
+    }
+
+    fn ouvrir_support(&mut self, a: Appareil, d: &Peripherique, s: Support, f: Sortie) -> Result<(), Erreur> {
+        let r = (|| {
+            self.c.configurer(d.slot, d.config.valeur)?;
+            if s.alternative != 0 {
+                self.c.choisir_alternative(d.slot, s.interface, s.alternative)?;
+            }
+            s.voies().iter().try_for_each(|e| self.c.ouvrir_endpoint(d.slot, e))
+        })();
+        if let Err(e) = r {
+            if !e.fatale() {
+                self.refuser_slot(a.slot, f)?;
+            }
+            return Err(e);
+        }
+        self.poser_etat(a.slot, Etat::Actif(Fonction::Support(s)));
+        f(Avis::Arrivee(a, *d, Fonction::Support(s)));
         Ok(())
     }
 
@@ -409,6 +433,7 @@ impl<H: Materiel> Pile<H> {
         let etat = match verdict {
             Verdict::Admettre(x) => Etat::Actif(x),
             Verdict::Demander(i) => Etat::Attente(i),
+            Verdict::DemanderSupport(i) => Etat::AttenteSupport(i),
             Verdict::Eprouver(i) => Etat::AttenteEpreuve(i),
             Verdict::Refuser(_) => return Ok(()),
         };
@@ -418,6 +443,8 @@ impl<H: Materiel> Pile<H> {
                 let r = match x {
                     Fonction::Hub => self.activer_hub(place, &desc, courant),
                     Fonction::Clavier(i) | Fonction::Autre(i) => self.activer(&desc, i.endpoints()),
+                    // Jamais admis d'office : ouvert par `ouvrir_support`.
+                    Fonction::Support(_) => Err(Erreur::Refus("support sans accord")),
                 };
                 if let Err(e) = r {
                     if e.fatale() {
@@ -429,6 +456,7 @@ impl<H: Materiel> Pile<H> {
                 f(Avis::Arrivee(app, desc, x));
             }
             Etat::Attente(_) => f(Avis::Demande(app, desc)),
+            Etat::AttenteSupport(_) => f(Avis::DemandeSupport(app, desc)),
             _ => f(Avis::EpreuveRequise(app, desc)),
         }
         Ok(())
@@ -831,6 +859,7 @@ impl<H: Materiel> Pile<H> {
     fn confie(&self, a: Appareil, dci: u8) -> Result<u8, Erreur> {
         match self.membre(a)?.etat {
             Etat::Actif(Fonction::Autre(i)) if i.endpoints().iter().any(|e| e.dci() == dci) => Ok(a.slot),
+            Etat::Actif(Fonction::Support(s)) if s.voies().iter().any(|e| e.dci() == dci) => Ok(a.slot),
             _ => Err(Erreur::Refus("appareil ou endpoint non confié")),
         }
     }

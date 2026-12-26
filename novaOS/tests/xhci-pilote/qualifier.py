@@ -103,11 +103,11 @@ def p2_code_faux(m):
 
 
 def p3_inconnus(m):
-    """Tablette, souris, son, réseau, carte à puce et disque : tous refusés."""
+    """Tablette, souris, son, réseau et carte à puce refusés ; disque bloqué, jamais ouvert."""
     for pilote, k in (("usb-tablet", {}), ("usb-mouse", {}), ("usb-audio", {"audiodev": "muet"}), ("usb-net", {}), ("usb-ccid", {}),
                       ("usb-storage", {"drive": "d0"})):
         m.brancher(pilote, "x", **k)
-        m.attendre(r"USB (refuse|echec) port=\d+")
+        m.attendre(r"USB support bloque" if pilote == "usb-storage" else r"USB (refuse|echec) port=\d+")
         m.absent("arrivee", 0.7)
         m.debrancher("x")
 

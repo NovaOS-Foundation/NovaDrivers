@@ -126,6 +126,8 @@ pub struct Endpoint {
     /// Transactions supplémentaires (USB 2) ou rafale (USB 3), moins un.
     pub rafale: u8,
     pub intervalle: u8,
+    /// Flux annoncés en USB 3 : exposant, zéro sans flux.
+    pub flux: u8,
 }
 impl Endpoint {
     pub fn entrant(&self) -> bool {
@@ -150,6 +152,16 @@ pub struct Interface {
 impl Interface {
     pub fn triplet(&self) -> (u8, u8, u8) {
         (self.classe, self.sous_classe, self.protocole)
+    }
+    /// Support Bulk-Only : exactement une entrée et une sortie Bulk.
+    pub fn bot(&self) -> Option<Support> {
+        match self.endpoints() {
+            [a, b] if self.triplet() == SUPPORT_BOT && a.type_ == EP_BULK && b.type_ == EP_BULK && a.entrant() != b.entrant() => {
+                let (e, s) = if a.entrant() { (*a, *b) } else { (*b, *a) };
+                Some(Support { interface: self.numero, voies: [e, s, Endpoint::default(), Endpoint::default()], ..Default::default() })
+            }
+            _ => None,
+        }
     }
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints[..self.nb]
@@ -213,7 +225,7 @@ pub fn interfaces(b: &[u8], vitesse: u8) -> Option<Interfaces> {
                     continue;
                 };
                 let w = u16::from_le_bytes([d[4], d[5]]);
-                let e = Endpoint { adresse: d[2] & 0x8f, type_: d[3] & 3, mps: w & 0x7ff, rafale: ((w >> 11) & 3) as u8, intervalle: d[6] };
+                let e = Endpoint { adresse: d[2] & 0x8f, type_: d[3] & 3, mps: w & 0x7ff, rafale: ((w >> 11) & 3) as u8, intervalle: d[6], flux: 0 };
                 let i = &mut r.liste[i];
                 let max = match (e.type_, vitesse) {
                     (EP_BULK, FULL) => 64,
@@ -251,6 +263,9 @@ pub fn interfaces(b: &[u8], vitesse: u8) -> Option<Interfaces> {
                         return None;
                     }
                     e.rafale = d[2];
+                    if e.type_ == EP_BULK {
+                        e.flux = d[3] & 0x1f;
+                    }
                 }
             }
             _ => {}
@@ -304,6 +319,91 @@ pub fn descripteur_hub(b: &[u8], ss: bool) -> Option<DescripteurHub> {
         return None;
     }
     Some(DescripteurHub { ports: b[2], delai_ms: b[5] as u32 * 2, ttt: if ss { 0 } else { (b[3] >> 5) & 3 } })
+}
+
+// --- Stockage (Mass Storage Class 1.4) ------------------------------------------
+
+pub const CLASSE_STOCKAGE: u8 = 8;
+/// Commandes SCSI, transport Bulk-Only.
+pub const SUPPORT_BOT: (u8, u8, u8) = (CLASSE_STOCKAGE, 6, 0x50);
+/// Commandes SCSI, transport UAS.
+pub const SUPPORT_UAS: (u8, u8, u8) = (CLASSE_STOCKAGE, 6, 0x62);
+/// Pipe Usage Descriptor (UASP) : rôle de l'endpoint qui précède.
+const DESC_ROLE: u8 = 0x24;
+
+/// Voies d'un support : entrée et sortie de données, puis, en UAS, commandes
+/// et états.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Support {
+    pub interface: u8,
+    pub alternative: u8,
+    pub uas: bool,
+    pub voies: [Endpoint; 4],
+}
+impl Support {
+    pub fn voies(&self) -> &[Endpoint] {
+        &self.voies[..if self.uas { 4 } else { 2 }]
+    }
+}
+
+/// Première alternative UAS complète d'une configuration déjà admise par
+/// [`interfaces`] : quatre endpoints Bulk, un par rôle, dans le bon sens, avec
+/// des flux en USB 3. Une alternative incomplète est ignorée.
+pub fn uas(b: &[u8], vitesse: u8) -> Option<Support> {
+    use crate::registres::{HIGH, SUPER};
+    let mps = match vitesse {
+        HIGH => 512,
+        SUPER => 1024,
+        _ => return None,
+    };
+    // Rôles 1 à 4 de la norme : commandes, états, entrée, sortie.
+    const VOIES: [(usize, bool); 4] = [(2, false), (3, true), (0, true), (1, false)];
+    let complet = |s: &Support, vus: u8| {
+        vus == 15 && s.voies.iter().enumerate().all(|(i, e)| {
+            s.voies[..i].iter().all(|x| x.adresse != e.adresse) && (vitesse == HIGH || i == 2 || e.flux != 0)
+        })
+    };
+    let mut s: Option<(Support, u8)> = None;
+    let mut e: Option<Endpoint> = None;
+    let mut o = 0;
+    while o + 2 <= b.len() {
+        let d = b.get(o..o + (b[o] as usize).max(2))?;
+        o += d.len();
+        match d[1] {
+            DESC_INTERFACE if d.len() >= 9 => {
+                if let Some((x, _)) = s.filter(|(x, v)| complet(x, *v)) {
+                    return Some(x);
+                }
+                s = ((d[5], d[6], d[7]) == SUPPORT_UAS && d[4] == 4)
+                    .then_some((Support { interface: d[2], alternative: d[3], uas: true, ..Default::default() }, 0));
+                e = None;
+            }
+            DESC_ENDPOINT if d.len() >= 7 => {
+                let x = Endpoint { adresse: d[2], type_: d[3] & 3, mps: u16::from_le_bytes([d[4], d[5]]), ..Default::default() };
+                e = (x.type_ == EP_BULK && x.mps == mps && x.adresse & 0x70 == 0 && x.adresse & 0xf != 0).then_some(x);
+            }
+            0x30 if d.len() >= 6 && d[2] <= 15 => {
+                if let Some(e) = e.as_mut() {
+                    (e.rafale, e.flux) = (d[2], d[3] & 0x1f);
+                }
+            }
+            DESC_ROLE if d.len() >= 4 => {
+                if let (Some((s, vus)), Some(e)) = (s.as_mut(), e.take())
+                    && let Some(&(v, entrant)) = VOIES.get((d[2] as usize).wrapping_sub(1))
+                    && e.entrant() == entrant
+                    && *vus & 1 << v == 0
+                {
+                    s.voies[v] = e;
+                    *vus |= 1 << v;
+                }
+            }
+            _ => {}
+        }
+    }
+    s.filter(|(x, v)| complet(x, *v)).map(|(x, _)| x)
+}
+pub fn set_interface(interface: u8, alternative: u8) -> [u8; 8] {
+    [0x01, 11, alternative, 0, interface, 0, 0, 0]
 }
 
 // --- Clavier Boot (HID 1.11, annexe B) -----------------------------------------

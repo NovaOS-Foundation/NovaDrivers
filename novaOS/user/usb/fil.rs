@@ -25,6 +25,20 @@ pub const AVIS: u32 = 9;
 /// Rapport Boot de huit octets d'un clavier lu (`detail` = slot). Le noyau ne
 /// retient que celui d'un clavier qu'il a lui-même admis ou qu'il éprouve.
 pub const RAPPORT: u32 = 10;
+/// Mot de rang `detail` du journal du noyau, pendant un dépôt accordé.
+pub const JOURNAL: u32 = 11;
+/// Millisecondes depuis le démarrage.
+pub const HEURE: u32 = 12;
+
+/// Rangs de `JOURNAL` : longueur du texte, session (aléa), identité GPT du
+/// disque de démarrage, version, puis le texte par mots de huit octets.
+pub const J_LONGUEUR: usize = 0;
+pub const J_SESSION: usize = 1;
+pub const J_SESSION_2: usize = 2;
+pub const J_DISQUE: usize = 3;
+pub const J_DISQUE_2: usize = 4;
+pub const J_VERSION: usize = 5;
+pub const J_TEXTE: usize = 8;
 
 pub const PAGES_MAX: usize = 512;
 pub const ATTENTE_MAX_MS: u32 = 1000;
@@ -62,6 +76,12 @@ pub const A_INCIDENT: u8 = 13;
 /// Fabricant << 16 | modèle annoncés par un clavier : pour l'écran d'essai, sans
 /// aucun droit attaché, car un appareil annonce ce qu'il veut.
 pub const A_IDENTITE: u8 = 14;
+/// Clé ou disque bloqué, `valeur` = sa date. Même règle que pour un clavier.
+pub const A_DEMANDE_SUPPORT: u8 = 15;
+/// Fin d'un dépôt : `valeur` = dossier BOOT | vidage confirmé << 8, ou motif << 16.
+pub const A_JOURNAL: u8 = 16;
+/// Support reconnu, `valeur` = nombre de secteurs annoncés.
+pub const A_SUPPORT: u8 = 17;
 
 /// Configuration remise au lancement.
 pub const MAGIE: u64 = u64::from_le_bytes(*b"NVUSB260");

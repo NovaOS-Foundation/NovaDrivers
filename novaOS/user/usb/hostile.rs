@@ -10,6 +10,10 @@ pub fn jouer(p: &mut Pile<Noyau>, cas: u64) {
     let op = hw.lire32(0) & 0xff;
     let rt_off = hw.lire32(0x18) & !0x1f;
     match cas {
+        // Lire le journal du noyau sans qu'aucun support soit ouvert.
+        0 => {
+            hw.appel(fil::JOURNAL, fil::J_LONGUEUR as u32, 0);
+        }
         // Donner au contrôleur une adresse que le noyau n'a pas accordée.
         1 => hw.ecrire64(rt_off + 0x20 + 0x18, 0x10_0000),
         // Lire puis écrire un registre hors de la liste.
