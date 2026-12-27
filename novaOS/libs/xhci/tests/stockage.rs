@@ -780,6 +780,20 @@ fn ecrire_comptes(f: &Fil, n: usize) -> Result<bool, Motif> {
     let mut s = Support::ouvrir(Bot::neuf(f.clone()))?;
     comptes::ecrire(&mut s, &GUID, n, &mut Journal(vec![0xa5; comptes::EMPLACEMENT]))
 }
+#[test]
+fn comptes_seuls_les_blocs_changes() {
+    let f = disque(avec_comptes(2 * BLOCS), Fautes::default());
+    ecrire_comptes(&f, 1).unwrap();
+    f.0.borrow_mut().ecritures.clear();
+    let mut v = vec![0xa5; comptes::EMPLACEMENT];
+    (v[3], v[9 * 4096]) = (1, 2);
+    let mut s = Support::ouvrir(Bot::neuf(f.clone())).unwrap();
+    assert_eq!(comptes::ecrire(&mut s, &GUID, 1, &mut Journal(v.clone())), Ok(true));
+    let z = CPT + BLOCS;
+    let attendus: Vec<_> = (z..z + 8).chain(z + 72..z + 80).collect();
+    assert_eq!(f.0.borrow().ecritures, attendus);
+    assert!(f.0.borrow().d[z * S..][..comptes::EMPLACEMENT] == v);
+}
 fn comptes_cantonnes(f: &Fil, n: usize) {
     let z = CPT + n * BLOCS..CPT + (n + 1) * BLOCS;
     assert!(f.0.borrow().ecritures.iter().all(|l| z.contains(l)));

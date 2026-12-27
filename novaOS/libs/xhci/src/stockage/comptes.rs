@@ -32,8 +32,11 @@ pub fn lire<P: Protocole>(s: &mut Support<P>, disque: &[u8; 16], f: &mut dyn FnM
     Ok(true)
 }
 
-/// Écrit un emplacement, puis le relit en entier une fois tout écrit. Rend vrai
-/// si le support confirme ses écritures.
+/// Écrit les blocs qui changent d'un emplacement, puis le relit en entier une fois
+/// tout écrit. Rend vrai si le support confirme ses écritures.
+///
+/// Une clé met bien plus de temps à écrire et à vider un bloc qu'à le lire, et le
+/// registre n'en occupe souvent qu'un.
 pub fn ecrire<P: Protocole>(s: &mut Support<P>, disque: &[u8; 16], emplacement: usize, source: &mut dyn Source) -> Result<bool, Motif> {
     let z = localiser(s, disque)?.ok_or(Motif::Partitions)?;
     if emplacement > 1 || source.longueur() != EMPLACEMENT {
@@ -45,13 +48,12 @@ pub fn ecrire<P: Protocole>(s: &mut Support<P>, disque: &[u8; 16], emplacement: 
         for p in (0..EMPLACEMENT).step_by(TRANSFERT) {
             let lba = debut + (p / SECTEUR) as u64;
             source.lire(p, &mut b)?;
-            if ecriture {
-                s.ecrire(lba, &b)?;
-            } else {
-                s.lire(lba, &mut relu)?;
-                if relu != b {
+            s.lire(lba, &mut relu)?;
+            if relu != b {
+                if !ecriture {
                     return Err(Motif::Relecture);
                 }
+                s.ecrire(lba, &b)?;
             }
         }
     }
