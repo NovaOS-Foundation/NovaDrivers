@@ -10,7 +10,7 @@ use super::{Motif, Protocole, SECTEUR, TRANSFERT, scsi::Support};
 
 pub const NOM: &str = "NOVACOMPTES";
 /// Octets d'un emplacement (`novaos_comptes::EMPLACEMENT`).
-pub const EMPLACEMENT: usize = 128 * 1024;
+pub const EMPLACEMENT: usize = 256 * 1024;
 const BLOCS: u64 = (EMPLACEMENT / SECTEUR) as u64;
 
 fn localiser<P: Protocole>(s: &mut Support<P>, disque: &[u8; 16]) -> Result<Option<Etendue>, Motif> {
