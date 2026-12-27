@@ -96,9 +96,12 @@ fn entete<P: Protocole>(s: &mut Support<P>, ici: u64) -> Result<Entete, Motif> {
     if juste && bornes { Ok(e) } else { Err(Motif::Partitions) }
 }
 
-/// Partition nommée NOVALOGS, seule à occuper ses secteurs.
-fn partition<P: Protocole>(s: &mut Support<P>, e: &Entete) -> Result<Etendue, Motif> {
-    const NOM: [u8; 18] = *b"N\0O\0V\0A\0L\0O\0G\0S\0\0\0";
+/// Partition de ce nom, seule à occuper ses secteurs. Absente : `None`.
+fn partition<P: Protocole>(s: &mut Support<P>, e: &Entete, nom: &str) -> Result<Option<Etendue>, Motif> {
+    let mut voulu = [0u8; 72];
+    for (d, c) in voulu.chunks_exact_mut(2).zip(nom.encode_utf16()) {
+        d.copy_from_slice(&c.to_le_bytes());
+    }
     let mut vues = [Etendue::default(); ENTREES_GPT];
     let mut trouvee = None;
     let mut crc = Crc(!0);
@@ -117,22 +120,22 @@ fn partition<P: Protocole>(s: &mut Support<P>, e: &Entete) -> Result<Etendue, Mo
             return Err(Motif::Partitions);
         }
         *vue = Etendue { lba: debut, blocs: fin - debut + 1 };
-        if x[56..74] == NOM && trouvee.replace(i).is_some() {
+        if x[56..128] == voulu && trouvee.replace(i).is_some() {
             return Err(Motif::Partitions);
         }
     }
     if !crc.0 as u64 != e.crc {
         return Err(Motif::Partitions);
     }
-    let i = trouvee.ok_or(Motif::SansNovalogs)?;
+    let Some(i) = trouvee else { return Ok(None) };
     if vues.iter().enumerate().any(|(j, v)| j != i && v.blocs != 0 && v.touche(&vues[i])) {
         return Err(Motif::Partitions);
     }
-    Ok(vues[i])
+    Ok(Some(vues[i]))
 }
 
-/// Localise NOVALOGS sur le support `voulu`, et sur lui seul.
-pub fn localiser<P: Protocole>(s: &mut Support<P>, voulu: &[u8; 16]) -> Result<Novalogs, Motif> {
+/// En-tête du support `voulu`, et de lui seul, avec sa copie de fin.
+fn table<P: Protocole>(s: &mut Support<P>, voulu: &[u8; 16]) -> Result<Entete, Motif> {
     let e = entete(s, 1)?;
     if e.disque != *voulu || *voulu == [0; 16] {
         return Err(Motif::AutreSupport);
@@ -143,7 +146,19 @@ pub fn localiser<P: Protocole>(s: &mut Support<P>, voulu: &[u8; 16]) -> Result<N
     if e.autre <= e.utile.1 || (Entete { table: e.table, autre: e.autre, ..copie }) != e || copie.autre != 1 {
         return Err(Motif::Partitions);
     }
-    let partition = partition(s, &e)?;
+    Ok(e)
+}
+
+/// Partition `nom` du support `voulu`, et de lui seul.
+pub(super) fn trouver<P: Protocole>(s: &mut Support<P>, voulu: &[u8; 16], nom: &str) -> Result<Option<Etendue>, Motif> {
+    let e = table(s, voulu)?;
+    partition(s, &e, nom)
+}
+
+/// Localise NOVALOGS sur le support `voulu`, et sur lui seul.
+pub fn localiser<P: Protocole>(s: &mut Support<P>, voulu: &[u8; 16]) -> Result<Novalogs, Motif> {
+    let e = table(s, voulu)?;
+    let partition = partition(s, &e, "NOVALOGS")?.ok_or(Motif::SansNovalogs)?;
     let emplacements = Volume::ouvrir(s, partition)?.emplacements(s)?;
     Ok(Novalogs { disque: e.disque, partition, emplacements })
 }

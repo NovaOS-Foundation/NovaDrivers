@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
-//! Dépôt du journal de démarrage sur un support que l'utilisateur a ouvert.
+//! Travail sur un support que l'utilisateur a ouvert : dépôt du journal de
+//! démarrage, partition des comptes.
 //!
-//! Un accord vaut un dépôt : à la fin, réussi ou non, l'appareil est retiré et
-//! son port attend un nouveau branchement.
+//! Seule la clé de démarrage qui porte des comptes reste ouverte. Pour toute
+//! autre, un accord vaut un dépôt : à la fin, réussi ou non, l'appareil est
+//! retiré et son port attend un nouveau branchement.
 use super::{Erreur, Noyau, Service, fil::*};
 use xhci::Appareil;
 use xhci::usb;
 use xhci::stockage::bot::Bot;
+use xhci::stockage::comptes;
 use xhci::stockage::depot::{self, Annonce, Depot, Source};
 use xhci::stockage::scsi::Support;
 use xhci::stockage::uas::Uas;
@@ -140,28 +143,131 @@ fn deposer(hw: Noyau, slot: u8, p: &mut impl Protocole) -> Result<Depot, Motif> 
     depot::deposer(&mut s, &a, &mut j)
 }
 
-pub fn journaliser(s: &mut Service, a: Appareil, voies: usb::Support) -> Result<(), Erreur> {
+/// Emplacement des comptes que le noyau demande d'écrire.
+struct Emplacement(Noyau);
+impl Source for Emplacement {
+    fn longueur(&self) -> usize {
+        comptes::EMPLACEMENT
+    }
+    fn lire(&mut self, p: usize, b: &mut [u8]) -> Result<(), Motif> {
+        for (k, m) in b.chunks_exact_mut(8).enumerate() {
+            let v = self.0.essayer(COMPTES_LIRE, (p / 8 + k) as u32, 0).map_err(|_| Motif::Bornes)?;
+            m.copy_from_slice(&v.to_le_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// Clé de démarrage gardée ouverte pour sa partition de comptes.
+#[derive(Clone, Copy)]
+pub struct Garde {
+    pub a: Appareil,
+    voies: usb::Support,
+}
+
+/// Travail à faire sur un support ouvert. Chacun reconnaît la clé à nouveau.
+#[derive(Clone, Copy)]
+enum Tache {
+    /// Remettre les comptes au noyau. Une clé sans comptes reçoit le journal.
+    Ouvrir,
+    Journal,
+    Comptes(usize),
+}
+enum Fin {
+    Garder,
+    Retirer,
+}
+
+fn accomplir(hw: Noyau, slot: u8, t: Tache, p: &mut impl Protocole) -> Fin {
+    match t {
+        Tache::Ouvrir => {
+            let r = (|| {
+                let disque = deux(hw, J_DISQUE)?;
+                let mut s = Support::ouvrir(&mut *p)?;
+                hw.avis(A_SUPPORT, slot, 0, s.blocs());
+                comptes::lire(&mut s, &disque, &mut |position, b| {
+                    for (k, m) in b.chunks_exact(8).enumerate() {
+                        let v = u64::from_le_bytes(m.try_into().unwrap());
+                        hw.essayer(COMPTES_POSER, (position / 8 + k) as u32, v).map_err(|_| Motif::Bornes)?;
+                    }
+                    Ok(())
+                })
+            })();
+            match r {
+                Ok(true) => {
+                    hw.avis(A_COMPTES, slot, 0, 0);
+                    return Fin::Garder;
+                }
+                Ok(false) => conclure(hw, slot, deposer(hw, slot, p)),
+                Err(m) => conclure(hw, slot, Err(m)),
+            }
+            Fin::Retirer
+        }
+        Tache::Journal => {
+            conclure(hw, slot, deposer(hw, slot, p));
+            Fin::Garder
+        }
+        Tache::Comptes(n) => {
+            let r = (|| {
+                let disque = deux(hw, J_DISQUE)?;
+                comptes::ecrire(&mut Support::ouvrir(p)?, &disque, n, &mut Emplacement(hw))
+            })();
+            // Sans confirmation, seule une nouvelle ouverture dira ce que la clé contient.
+            let (v, fin) = match r {
+                Ok(durable) => (1 | (durable as u64) << 8, Fin::Garder),
+                Err(m) => ((m as u64) << 16, Fin::Retirer),
+            };
+            hw.avis(A_COMPTES_ECRITS, slot, 0, v);
+            fin
+        }
+    }
+}
+
+/// Rend vrai si le support reste ouvert.
+fn mener(s: &mut Service, g: Garde, t: Tache) -> Result<bool, Erreur> {
     let hw = s.p.c.hw;
+    let Garde { a, voies } = g;
     let fin = hw.appel(HEURE, 0, 0) + DEPOT_MS;
     let flux = voies.voies[Voie::Etats as usize].flux != 0;
     let l = Lien { s, a, voies, fin, panne: None };
     let (r, panne) = if voies.uas {
         let mut p = Uas::neuf(l, flux);
-        (deposer(hw, a.slot(), &mut p), p.tuyaux.panne)
+        (accomplir(hw, a.slot(), t, &mut p), p.tuyaux.panne)
     } else {
         let mut p = Bot::neuf(l);
-        (deposer(hw, a.slot(), &mut p), p.tuyaux.panne)
+        (accomplir(hw, a.slot(), t, &mut p), p.tuyaux.panne)
     };
     if let Some(e) = panne {
         return Err(e);
     }
-    conclure(hw, a.slot(), r);
-    if s.p.present(a) {
+    let present = s.p.present(a);
+    if present && matches!(r, Fin::Retirer) {
         let mut parti = Ok(());
         s.p.refuser(a, &mut |x| if parti.is_ok() { parti = super::traiter(hw, x) })?;
         parti?;
     }
-    Ok(())
+    Ok(present && matches!(r, Fin::Garder))
+}
+
+/// Support que l'utilisateur vient d'ouvrir : gardé s'il porte les comptes.
+pub fn ouvrir(s: &mut Service, a: Appareil, voies: usb::Support) -> Result<Option<Garde>, Erreur> {
+    let g = Garde { a, voies };
+    Ok(mener(s, g, Tache::Ouvrir)?.then_some(g))
+}
+
+/// Ordre du noyau pour la clé gardée. Un ordre pour un autre support ne fait rien.
+pub fn obeir(s: &mut Service, g: Garde, ordre: u64) -> Result<Option<Garde>, Erreur> {
+    if !s.p.present(g.a) {
+        return Ok(None);
+    }
+    if (ordre >> 8) as u8 != g.a.slot() || ordre >> 16 != g.a.date() {
+        return Ok(Some(g));
+    }
+    let t = match ordre & 0xff {
+        O_JOURNAL => Tache::Journal,
+        n => Tache::Comptes((n - O_COMPTES) as usize),
+    };
+    Ok(mener(s, g, t)?.then_some(g))
 }
 
 pub fn conclure(hw: Noyau, slot: u8, r: Result<Depot, Motif>) {

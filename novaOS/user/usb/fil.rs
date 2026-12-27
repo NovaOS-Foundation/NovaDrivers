@@ -29,6 +29,11 @@ pub const RAPPORT: u32 = 10;
 pub const JOURNAL: u32 = 11;
 /// Millisecondes depuis le démarrage.
 pub const HEURE: u32 = 12;
+/// Mot de rang `detail` de la partition des comptes, dans l'ordre, pendant l'ouverture
+/// d'une clé acceptée. Le noyau n'en lit rien : il le remet au service des comptes.
+pub const COMPTES_POSER: u32 = 13;
+/// Mot de rang `detail` de l'emplacement que l'ordre `O_COMPTES` demande d'écrire.
+pub const COMPTES_LIRE: u32 = 14;
 
 /// Rangs de `JOURNAL` : longueur du texte, session (aléa), identité GPT du
 /// disque de démarrage, version, puis le texte par mots de huit octets.
@@ -55,6 +60,10 @@ pub const O_FINIR: u64 = 6;
 pub const O_EPROUVER: u64 = 7;
 /// Essais du confinement : le pilote joue un programme hostile, cas au-dessus.
 pub const O_HOSTILE: u64 = 8;
+/// Dépose le journal sur la clé gardée ouverte pour les comptes.
+pub const O_JOURNAL: u64 = 9;
+/// Écrit l'emplacement 0 (`O_COMPTES`) ou 1 (`O_COMPTES + 1`) des comptes.
+pub const O_COMPTES: u64 = 10;
 
 pub const A_PRET: u8 = 1;
 /// `valeur` = fonction << 24 | classe, sous-classe, protocole.
@@ -82,6 +91,10 @@ pub const A_DEMANDE_SUPPORT: u8 = 15;
 pub const A_JOURNAL: u8 = 16;
 /// Support reconnu, `valeur` = nombre de secteurs annoncés.
 pub const A_SUPPORT: u8 = 17;
+/// Comptes entièrement remis au noyau : la clé reste ouverte pour eux.
+pub const A_COMPTES: u8 = 18;
+/// Fin d'une écriture des comptes : 1 | vidage confirmé << 8, ou motif << 16.
+pub const A_COMPTES_ECRITS: u8 = 19;
 
 /// Configuration remise au lancement.
 pub const MAGIE: u64 = u64::from_le_bytes(*b"NVUSB260");

@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use xhci::Erreur;
 use xhci::stockage::bot::Bot;
+use xhci::stockage::comptes;
 use xhci::stockage::depot::{self, Annonce, Source};
 use xhci::stockage::novalogs::{self, FICHIERS, crc32};
 use xhci::stockage::scsi::Support;
@@ -750,4 +751,98 @@ fn uas_descripteurs() {
     let c = config(&bons(512, None), 1, 0x62);
     (0..c.len()).for_each(|n| drop(usb::uas(&c[..n], 3)));
     refus(&[9, 4, 0, 1, 4, 8, 6, 0x62, 0, 0, 0, 200, 5], 3);
+}
+
+/// Partition des comptes, entre la fin de NOVALOGS et la copie de la table.
+const CPT: usize = LOG + PART;
+const BLOCS: usize = comptes::EMPLACEMENT / S;
+fn avec_comptes(blocs: usize) -> Vec<u8> {
+    let mut d = image();
+    let o = 2 * S + 128 * 2;
+    d[o] = 3;
+    poser(&mut d, o + 32, &(CPT as u64).to_le_bytes());
+    poser(&mut d, o + 40, &((CPT + blocs - 1) as u64).to_le_bytes());
+    comptes::NOM.encode_utf16().enumerate().for_each(|(k, c)| poser(&mut d, o + 56 + 2 * k, &c.to_le_bytes()));
+    (0..2 * comptes::EMPLACEMENT).for_each(|i| d[CPT * S + i] = (i / 7) as u8);
+    sceller_gpt(&mut d);
+    d
+}
+fn lire_comptes(f: &Fil) -> Result<Option<Vec<u8>>, Motif> {
+    let mut v = vec![];
+    let r = comptes::lire(&mut Support::ouvrir(Bot::neuf(f.clone()))?, &GUID, &mut |p, b| {
+        assert_eq!(p, v.len());
+        v.extend(b);
+        Ok(())
+    })?;
+    Ok(r.then_some(v))
+}
+fn ecrire_comptes(f: &Fil, n: usize) -> Result<bool, Motif> {
+    let mut s = Support::ouvrir(Bot::neuf(f.clone()))?;
+    comptes::ecrire(&mut s, &GUID, n, &mut Journal(vec![0xa5; comptes::EMPLACEMENT]))
+}
+fn comptes_cantonnes(f: &Fil, n: usize) {
+    let z = CPT + n * BLOCS..CPT + (n + 1) * BLOCS;
+    assert!(f.0.borrow().ecritures.iter().all(|l| z.contains(l)));
+}
+
+#[test]
+fn comptes_lus_puis_ecrits() {
+    assert_eq!(lire_comptes(&disque(image(), Fautes::default())), Ok(None));
+    let f = disque(avec_comptes(2 * BLOCS), Fautes::default());
+    let avant = lire_comptes(&f).unwrap().unwrap();
+    assert!(avant == f.0.borrow().d[CPT * S..][..2 * comptes::EMPLACEMENT]);
+    for n in 0..2 {
+        f.0.borrow_mut().ecritures.clear();
+        assert_eq!(ecrire_comptes(&f, n), Ok(true));
+        comptes_cantonnes(&f, n);
+        assert_eq!(f.0.borrow().ecritures.len(), BLOCS);
+    }
+    assert!(lire_comptes(&f).unwrap().unwrap().iter().all(|o| *o == 0xa5));
+    assert_eq!(ecrire_comptes(&f, 2), Err(Motif::Bornes));
+    // Le journal se dépose toujours, à côté des comptes.
+    f.0.borrow_mut().ecritures.clear();
+    assert_eq!(deposer(&f).unwrap().emplacement, 1);
+    cantonne(&f, 1);
+    let f = disque(avec_comptes(2 * BLOCS), Fautes { sans_vidage: true, ..Default::default() });
+    assert_eq!(ecrire_comptes(&f, 1), Ok(false));
+}
+
+#[test]
+fn comptes_refuses() {
+    for blocs in [BLOCS, 2 * BLOCS - 1, 2 * BLOCS + 1] {
+        let f = disque(avec_comptes(blocs), Fautes::default());
+        assert_eq!((lire_comptes(&f), ecrire_comptes(&f, 0)), (Err(Motif::Partitions), Err(Motif::Partitions)));
+        assert!(f.0.borrow().ecritures.is_empty());
+    }
+    let f = disque(image(), Fautes::default());
+    assert_eq!(ecrire_comptes(&f, 0), Err(Motif::Partitions));
+    let mut d = avec_comptes(2 * BLOCS);
+    poser(&mut d, S + 56, &[9; 16]);
+    poser(&mut d, (TOTAL - 1) * S + 56, &[9; 16]);
+    for l in [1, TOTAL - 1] {
+        d[l * S + 16..l * S + 20].fill(0);
+        let c = crc32(&d[l * S..l * S + 92]);
+        poser(&mut d, l * S + 16, &c.to_le_bytes());
+    }
+    let f = disque(d, Fautes::default());
+    assert_eq!((lire_comptes(&f), ecrire_comptes(&f, 0)), (Err(Motif::AutreSupport), Err(Motif::AutreSupport)));
+    assert!(f.0.borrow().ecritures.is_empty());
+    let f = disque(avec_comptes(2 * BLOCS), Fautes { oubli: Some(BLOCS), ..Default::default() });
+    assert_eq!(ecrire_comptes(&f, 0), Err(Motif::Relecture));
+    let f = disque(avec_comptes(2 * BLOCS), Fautes { protege: true, ..Default::default() });
+    assert_eq!(ecrire_comptes(&f, 0), Err(Motif::Protege));
+}
+
+#[test]
+fn comptes_retrait_en_cours() {
+    let sain = disque(avec_comptes(2 * BLOCS), Fautes::default());
+    ecrire_comptes(&sain, 1).unwrap();
+    let (total, avant) = (sain.0.borrow().transferts, avec_comptes(2 * BLOCS));
+    for n in (0..total).step_by(5) {
+        let f = disque(avant.clone(), Fautes { retrait: Some(n), ..Default::default() });
+        assert_eq!(ecrire_comptes(&f, 1), Err(Motif::Retire), "transfert {n}");
+        comptes_cantonnes(&f, 1);
+        // L'autre emplacement garde ses octets.
+        assert!(f.0.borrow().d[..(CPT + BLOCS) * S] == avant[..(CPT + BLOCS) * S]);
+    }
 }

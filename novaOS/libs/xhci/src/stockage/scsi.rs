@@ -105,7 +105,7 @@ impl<P: Protocole> Support<P> {
     }
 
     /// Écrit, vide le cache du support, puis relit et compare. Jamais rejoué.
-    /// Réservé au dépôt, qui a borné l'adresse.
+    /// Réservé au dépôt et aux comptes, qui ont borné l'adresse.
     pub(super) fn ecrire(&mut self, lba: u64, b: &[u8]) -> Result<(), Motif> {
         let cdb = self.bloc(0x2a, lba, b.len())?;
         let (r, s) = self.commander(&cdb, Donnees::Sortie(b))?;

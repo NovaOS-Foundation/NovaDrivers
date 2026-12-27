@@ -220,6 +220,9 @@ struct Service {
     p: Pile<Noyau>,
     vues: u64,
     ouvert: Option<(Appareil, xhci::usb::Support)>,
+    /// Clé des comptes, gardée ouverte, et les ordres qui la visent.
+    garde: Option<support::Garde>,
+    ordres: [u64; 2],
 }
 
 impl Service {
@@ -231,6 +234,12 @@ impl Service {
         let mut b = Boite { v: [None; FILE], n: 0, perdu: false };
         let ordre = hw.appel(ORDRE, 0, 0);
         let mut actif = obeir(p, ordre, &mut b)?;
+        // Servi hors de ce pas : un travail en cours sur la clé l'appelle aussi.
+        match ordre & 0xff {
+            O_JOURNAL => self.ordres[0] = ordre,
+            n if n >= O_COMPTES && n < O_COMPTES + 2 => self.ordres[1] = ordre,
+            _ => {}
+        }
         p.c.acquitter_interruption();
         p.avancer(&mut |a| b.poser(a))?;
         for a in b.v[..b.n].iter().flatten() {
@@ -257,12 +266,18 @@ fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
     let mut c = Controleur::initialiser(hw)?;
     c.interruptions()?;
     c.hw.attendre_us(200_000);
-    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None };
+    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, garde: None, ordres: [0; 2] };
     hw.avis(A_PRET, 0, s.p.c.cap.max_ports, s.p.c.cap.version as u64);
     loop {
         s.pas(REPOS_MS)?;
         if let Some((a, i)) = s.ouvert.take() {
-            support::journaliser(&mut s, a, i)?;
+            s.garde = support::ouvrir(&mut s, a, i)?;
+        }
+        for k in 0..s.ordres.len() {
+            let ordre = core::mem::take(&mut s.ordres[k]);
+            if let Some(g) = s.garde.filter(|_| ordre != 0) {
+                s.garde = support::obeir(&mut s, g, ordre)?;
+            }
         }
     }
 }
