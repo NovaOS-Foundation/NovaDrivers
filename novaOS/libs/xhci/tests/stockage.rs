@@ -8,6 +8,7 @@ use std::rc::Rc;
 use xhci::Erreur;
 use xhci::stockage::bot::Bot;
 use xhci::stockage::comptes;
+use xhci::stockage::fichiers::{self, Zone};
 use xhci::stockage::depot::{self, Annonce, Source};
 use xhci::stockage::novalogs::{self, FICHIERS, crc32};
 use xhci::stockage::scsi::Support;
@@ -21,7 +22,7 @@ const GUID: [u8; 16] = *b"disque-de-l-essa";
 const PART: usize = 33 * 2048;
 const ESP: usize = 2048;
 const LOG: usize = ESP + PART;
-const TOTAL: usize = 68 * 2048;
+const TOTAL: usize = 80 * 2048;
 const RESERVES: usize = 32;
 
 fn poser(d: &mut [u8], o: usize, b: &[u8]) {
@@ -859,4 +860,83 @@ fn comptes_retrait_en_cours() {
         // L'autre emplacement garde ses octets.
         assert!(f.0.borrow().d[..(CPT + BLOCS) * S] == avant[..(CPT + BLOCS) * S]);
     }
+}
+
+/// Partition des fichiers, après celle des comptes.
+const FIC: usize = CPT + 2 * BLOCS;
+fn avec_fichiers(secteurs: usize) -> Vec<u8> {
+    let mut d = avec_comptes(2 * BLOCS);
+    let o = 2 * S + 128 * 3;
+    d[o] = 4;
+    poser(&mut d, o + 32, &(FIC as u64).to_le_bytes());
+    poser(&mut d, o + 40, &((FIC + secteurs - 1) as u64).to_le_bytes());
+    fichiers::NOM.encode_utf16().enumerate().for_each(|(k, c)| poser(&mut d, o + 56 + 2 * k, &c.to_le_bytes()));
+    sceller_gpt(&mut d);
+    d
+}
+fn zone(f: &Fil) -> Result<Option<Zone>, Motif> {
+    fichiers::localiser(&mut Support::ouvrir(Bot::neuf(f.clone()))?, &GUID)
+}
+fn garder(f: &Fil, z: &Zone, pages: &[(u64, u8)]) -> Result<bool, Motif> {
+    let mut s = fichiers::reprendre(Bot::neuf(f.clone()), z, &GUID)?;
+    fichiers::ecrire(&mut s, z, pages.len(), &mut |k, b| {
+        b.fill(pages[k].1);
+        Ok(pages[k].0)
+    })
+}
+const PETITE: usize = 8 * fichiers::PAGES_MIN as usize;
+
+#[test]
+fn fichiers_dans_leur_partition() {
+    assert_eq!(zone(&disque(avec_comptes(2 * BLOCS), Fautes::default())), Ok(None));
+    let f = disque(avec_fichiers(PETITE), Fautes::default());
+    let z = zone(&f).unwrap().unwrap();
+    assert_eq!(z.pages(), fichiers::PAGES_MIN);
+    let vidages = f.0.borrow().vidages;
+    assert_eq!(garder(&f, &z, &[(0, 1), (7, 2), (z.pages() - 1, 3)]), Ok(true));
+    // Un seul vidage pour le lot, et rien hors des trois pages.
+    assert_eq!(f.0.borrow().vidages, vidages + 1);
+    let attendus: Vec<_> = [0, 7, PETITE / 8 - 1].iter().flat_map(|p| FIC + 8 * p..FIC + 8 * p + 8).collect();
+    assert_eq!(f.0.borrow().ecritures, attendus);
+    let mut lues = vec![];
+    let mut s = fichiers::reprendre(Bot::neuf(f.clone()), &z, &GUID).unwrap();
+    fichiers::lire(&mut s, &z, 6, 2, &mut |k, b| {
+        lues.push((k, b[0], b[4095]));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(lues, [(0, 0, 0), (1, 2, 2)]);
+    // Au-delà de la dernière page : rien n'est lu ni écrit.
+    f.0.borrow_mut().ecritures.clear();
+    assert_eq!(garder(&f, &z, &[(z.pages(), 9)]), Err(Motif::Bornes));
+    assert_eq!(garder(&f, &z, &[(u64::MAX, 9)]), Err(Motif::Bornes));
+    assert_eq!(fichiers::lire(&mut s, &z, z.pages() - 1, 2, &mut |_, _| Ok(())), Err(Motif::Bornes));
+    assert_eq!(fichiers::lire(&mut s, &z, u64::MAX, 2, &mut |_, _| Ok(())), Err(Motif::Bornes));
+    assert!(f.0.borrow().ecritures.is_empty());
+}
+
+#[test]
+fn fichiers_refuses() {
+    for secteurs in [8, PETITE - 8, PETITE + 1] {
+        let f = disque(avec_fichiers(secteurs), Fautes::default());
+        assert_eq!(zone(&f), Err(Motif::Partitions));
+    }
+    let f = disque(avec_fichiers(PETITE), Fautes::default());
+    let z = zone(&f).unwrap().unwrap();
+    // Écriture perdue par une clé menteuse : la relecture la trouve.
+    f.0.borrow_mut().f.oubli = Some(0);
+    assert_eq!(garder(&f, &z, &[(3, 5)]), Err(Motif::Relecture));
+    // Une clé qui signale un évènement et n'est plus la même n'est plus écrite.
+    let mut autre = avec_fichiers(PETITE);
+    for l in [1, TOTAL - 1] {
+        autre[l * S + 56] ^= 1;
+        poser(&mut autre, l * S + 16, &[0; 4]);
+        let c = crc32(&autre[l * S..l * S + 92]);
+        poser(&mut autre, l * S + 16, &c.to_le_bytes());
+    }
+    let g = disque(autre, Fautes { lent: 1, ..Default::default() });
+    assert_eq!(garder(&g, &z, &[(3, 5)]), Err(Motif::AutreSupport));
+    assert!(g.0.borrow().ecritures.is_empty());
+    let f = disque(avec_fichiers(PETITE), Fautes { sans_vidage: true, ..Default::default() });
+    assert_eq!(garder(&f, &z, &[(3, 5)]), Ok(false));
 }

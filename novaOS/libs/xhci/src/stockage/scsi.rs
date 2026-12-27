@@ -38,6 +38,15 @@ impl<P: Protocole> Support<P> {
         Ok(s)
     }
 
+    /// Le support répond-il encore, sans rien signaler ?
+    pub(super) fn pret(p: &mut P) -> Result<bool, Motif> {
+        Ok(p.executer(&[0; 6], Donnees::Rien)?.reussie)
+    }
+    /// Support déjà reconnu, dont la capacité est connue.
+    pub(super) fn repris(p: P, blocs: u64, sans_vidage: bool) -> Self {
+        Self { p, blocs, sans_vidage }
+    }
+
     fn capacite(&mut self) -> Result<u64, Motif> {
         let mut c = [0u8; 8];
         let (r, _) = self.commander(&[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0], Donnees::Entree(&mut c))?;
@@ -104,26 +113,39 @@ impl<P: Protocole> Support<P> {
         Err(Motif::LectureRefusee)
     }
 
-    /// Écrit, vide le cache du support, puis relit et compare. Jamais rejoué.
-    /// Réservé au dépôt et aux comptes, qui ont borné l'adresse.
-    pub(super) fn ecrire(&mut self, lba: u64, b: &[u8]) -> Result<(), Motif> {
+    /// Écrit sans attendre que le support ait vidé son cache. Jamais rejoué.
+    pub(super) fn envoyer(&mut self, lba: u64, b: &[u8]) -> Result<(), Motif> {
         let cdb = self.bloc(0x2a, lba, b.len())?;
         let (r, s) = self.commander(&cdb, Donnees::Sortie(b))?;
         match (r.reussie, s[0]) {
-            (true, _) if r.octets == b.len() => {}
-            (true, _) => return Err(Motif::Reponse),
-            (_, PROTEGE) => return Err(Motif::Protege),
-            _ => return Err(Motif::EcritureRefusee),
+            (true, _) if r.octets == b.len() => Ok(()),
+            (true, _) => Err(Motif::Reponse),
+            (_, PROTEGE) => Err(Motif::Protege),
+            _ => Err(Motif::EcritureRefusee),
         }
+    }
+    fn synchroniser(&mut self, cdb: &[u8; 10]) -> Result<(), Motif> {
         if !self.sans_vidage {
-            let cdb = self.bloc(0x35, lba, b.len())?;
-            let (r, s) = self.commander(&cdb, Donnees::Rien)?;
+            let (r, s) = self.commander(cdb, Donnees::Rien)?;
             match (r.reussie, s[0]) {
                 (true, _) => {}
                 (_, ILLEGAL) => self.sans_vidage = true,
                 _ => return Err(Motif::EcritureRefusee),
             }
         }
+        Ok(())
+    }
+    /// Vide tout le cache du support (adresse et longueur nulles).
+    pub(super) fn vider(&mut self) -> Result<(), Motif> {
+        self.synchroniser(&[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    /// Écrit, vide le cache du support, puis relit et compare. Jamais rejoué.
+    /// Réservé au dépôt et aux comptes, qui ont borné l'adresse.
+    pub(super) fn ecrire(&mut self, lba: u64, b: &[u8]) -> Result<(), Motif> {
+        self.envoyer(lba, b)?;
+        let cdb = self.bloc(0x35, lba, b.len())?;
+        self.synchroniser(&cdb)?;
         let mut relu = [0u8; TRANSFERT];
         self.lire(lba, &mut relu[..b.len()])?;
         if relu[..b.len()] == *b { Ok(()) } else { Err(Motif::Relecture) }

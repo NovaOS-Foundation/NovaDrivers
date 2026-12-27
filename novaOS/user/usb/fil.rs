@@ -34,6 +34,13 @@ pub const HEURE: u32 = 12;
 pub const COMPTES_POSER: u32 = 13;
 /// Mot de rang `detail` de l'emplacement que l'ordre `O_COMPTES` demande d'écrire.
 pub const COMPTES_LIRE: u32 = 14;
+/// Mot de rang `detail` de la demande que porte l'ordre `O_FICHIERS` : sens (1 lit,
+/// 2 écrit) | nombre de pages << 32, puis leurs numéros, puis, pour écrire, leur contenu.
+pub const FICHIERS_LIRE: u32 = 15;
+/// Mot de rang `detail` des pages lues, dans l'ordre.
+pub const FICHIERS_POSER: u32 = 16;
+/// Pages au plus par demande.
+pub const FICHIERS_LOT: usize = 64;
 
 /// Rangs de `JOURNAL` : longueur du texte, session (aléa), identité GPT du
 /// disque de démarrage, version, puis le texte par mots de huit octets.
@@ -64,6 +71,8 @@ pub const O_HOSTILE: u64 = 8;
 pub const O_JOURNAL: u64 = 9;
 /// Écrit l'emplacement 0 (`O_COMPTES`) ou 1 (`O_COMPTES + 1`) des comptes.
 pub const O_COMPTES: u64 = 10;
+/// Lit ou écrit des pages de la partition des fichiers.
+pub const O_FICHIERS: u64 = 12;
 
 pub const A_PRET: u8 = 1;
 /// `valeur` = fonction << 24 | classe, sous-classe, protocole.
@@ -95,6 +104,11 @@ pub const A_SUPPORT: u8 = 17;
 pub const A_COMPTES: u8 = 18;
 /// Fin d'une écriture des comptes : 1 | vidage confirmé << 8, ou motif << 16.
 pub const A_COMPTES_ECRITS: u8 = 19;
+/// Partition des fichiers trouvée avant la remise des comptes, `valeur` = ses pages de
+/// 4 Kio, ou zéro sans partition.
+pub const A_FICHIERS: u8 = 20;
+/// Fin d'une demande sur les fichiers : même valeur que pour les comptes.
+pub const A_FICHIERS_FAITS: u8 = 21;
 
 /// Configuration remise au lancement.
 pub const MAGIE: u64 = u64::from_le_bytes(*b"NVUSB260");

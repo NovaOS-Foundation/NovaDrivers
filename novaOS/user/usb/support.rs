@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Travail sur un support que l'utilisateur a ouvert : dépôt du journal de
-//! démarrage, partition des comptes.
+//! démarrage, partition des comptes, partition des fichiers.
 //!
 //! Seule la clé de démarrage qui porte des comptes reste ouverte. Pour toute
 //! autre, un accord vaut un dépôt : à la fin, réussi ou non, l'appareil est
@@ -11,6 +11,7 @@ use xhci::usb;
 use xhci::stockage::bot::Bot;
 use xhci::stockage::comptes;
 use xhci::stockage::depot::{self, Annonce, Depot, Source};
+use xhci::stockage::fichiers::{self, Zone};
 use xhci::stockage::scsi::Support;
 use xhci::stockage::uas::Uas;
 use xhci::stockage::{Motif, Protocole, Tuyaux, Voie};
@@ -158,33 +159,69 @@ impl Source for Emplacement {
     }
 }
 
-/// Clé de démarrage gardée ouverte pour sa partition de comptes.
+/// Clé de démarrage gardée ouverte pour ses comptes et ses fichiers.
 #[derive(Clone, Copy)]
 pub struct Garde {
     pub a: Appareil,
     voies: usb::Support,
+    /// Partition des fichiers, reconnue à l'ouverture.
+    zone: Option<Zone>,
 }
 
-/// Travail à faire sur un support ouvert. Chacun reconnaît la clé à nouveau.
+/// Travail à faire sur un support ouvert. Chacun reconnaît la clé à nouveau, sauf
+/// [`Tache::Fichiers`], trop fréquent, qui garde l'étendue trouvée à l'ouverture.
 #[derive(Clone, Copy)]
 enum Tache {
     /// Remettre les comptes au noyau. Une clé sans comptes reçoit le journal.
     Ouvrir,
     Journal,
     Comptes(usize),
+    Fichiers,
 }
 enum Fin {
     Garder,
     Retirer,
 }
 
-fn accomplir(hw: Noyau, slot: u8, t: Tache, p: &mut impl Protocole) -> Fin {
+/// Demande du noyau sur la partition des fichiers. Rend vrai si la clé confirme.
+fn servir_fichiers(hw: Noyau, zone: Option<Zone>, p: &mut impl Protocole) -> Result<bool, Motif> {
+    let mot = |k: usize| hw.essayer(FICHIERS_LIRE, k as u32, 0).map_err(|_| Motif::Bornes);
+    let z = zone.ok_or(Motif::Partitions)?;
+    let tete = mot(0)?;
+    let n = (tete >> 32) as usize;
+    if n == 0 || n > FICHIERS_LOT {
+        return Err(Motif::Bornes);
+    }
+    let mut s = fichiers::reprendre(p, &z, &deux(hw, J_DISQUE)?)?;
+    const MOTS: usize = fichiers::PAGE / 8;
+    if tete as u32 == 1 {
+        fichiers::lire(&mut s, &z, mot(1)?, n, &mut |k, b| {
+            for (j, m) in b.chunks_exact(8).enumerate() {
+                let v = u64::from_le_bytes(m.try_into().unwrap());
+                hw.essayer(FICHIERS_POSER, (k * MOTS + j) as u32, v).map_err(|_| Motif::Bornes)?;
+            }
+            Ok(())
+        })?;
+        return Ok(true);
+    }
+    fichiers::ecrire(&mut s, &z, n, &mut |k, b| {
+        for (j, m) in b.chunks_exact_mut(8).enumerate() {
+            m.copy_from_slice(&mot(1 + n + k * MOTS + j)?.to_le_bytes());
+        }
+        mot(1 + k)
+    })
+}
+
+fn accomplir(hw: Noyau, slot: u8, t: Tache, zone: &mut Option<Zone>, p: &mut impl Protocole) -> Fin {
     match t {
         Tache::Ouvrir => {
             let r = (|| {
                 let disque = deux(hw, J_DISQUE)?;
                 let mut s = Support::ouvrir(&mut *p)?;
                 hw.avis(A_SUPPORT, slot, 0, s.blocs());
+                // Avant les comptes : leur remise fige ce que cette clé offre.
+                *zone = fichiers::localiser(&mut s, &disque)?;
+                hw.avis(A_FICHIERS, slot, 0, zone.map_or(0, |z| z.pages()));
                 comptes::lire(&mut s, &disque, &mut |position, b| {
                     for (k, m) in b.chunks_exact(8).enumerate() {
                         let v = u64::from_le_bytes(m.try_into().unwrap());
@@ -220,22 +257,30 @@ fn accomplir(hw: Noyau, slot: u8, t: Tache, p: &mut impl Protocole) -> Fin {
             hw.avis(A_COMPTES_ECRITS, slot, 0, v);
             fin
         }
+        Tache::Fichiers => {
+            let (v, fin) = match servir_fichiers(hw, *zone, p) {
+                Ok(durable) => (1 | (durable as u64) << 8, Fin::Garder),
+                Err(m) => ((m as u64) << 16, Fin::Retirer),
+            };
+            hw.avis(A_FICHIERS_FAITS, slot, 0, v);
+            fin
+        }
     }
 }
 
-/// Rend vrai si le support reste ouvert.
-fn mener(s: &mut Service, g: Garde, t: Tache) -> Result<bool, Erreur> {
+/// Rend la garde si le support reste ouvert.
+fn mener(s: &mut Service, g: Garde, t: Tache) -> Result<Option<Garde>, Erreur> {
     let hw = s.p.c.hw;
-    let Garde { a, voies } = g;
+    let Garde { a, voies, mut zone } = g;
     let fin = hw.appel(HEURE, 0, 0) + DEPOT_MS;
     let flux = voies.voies[Voie::Etats as usize].flux != 0;
     let l = Lien { s, a, voies, fin, panne: None };
     let (r, panne) = if voies.uas {
         let mut p = Uas::neuf(l, flux);
-        (accomplir(hw, a.slot(), t, &mut p), p.tuyaux.panne)
+        (accomplir(hw, a.slot(), t, &mut zone, &mut p), p.tuyaux.panne)
     } else {
         let mut p = Bot::neuf(l);
-        (accomplir(hw, a.slot(), t, &mut p), p.tuyaux.panne)
+        (accomplir(hw, a.slot(), t, &mut zone, &mut p), p.tuyaux.panne)
     };
     if let Some(e) = panne {
         return Err(e);
@@ -246,13 +291,12 @@ fn mener(s: &mut Service, g: Garde, t: Tache) -> Result<bool, Erreur> {
         s.p.refuser(a, &mut |x| if parti.is_ok() { parti = super::traiter(hw, x) })?;
         parti?;
     }
-    Ok(present && matches!(r, Fin::Garder))
+    Ok((present && matches!(r, Fin::Garder)).then_some(Garde { a, voies, zone }))
 }
 
 /// Support que l'utilisateur vient d'ouvrir : gardé s'il porte les comptes.
 pub fn ouvrir(s: &mut Service, a: Appareil, voies: usb::Support) -> Result<Option<Garde>, Erreur> {
-    let g = Garde { a, voies };
-    Ok(mener(s, g, Tache::Ouvrir)?.then_some(g))
+    mener(s, Garde { a, voies, zone: None }, Tache::Ouvrir)
 }
 
 /// Ordre du noyau pour la clé gardée. Un ordre pour un autre support ne fait rien.
@@ -265,9 +309,10 @@ pub fn obeir(s: &mut Service, g: Garde, ordre: u64) -> Result<Option<Garde>, Err
     }
     let t = match ordre & 0xff {
         O_JOURNAL => Tache::Journal,
+        O_FICHIERS => Tache::Fichiers,
         n => Tache::Comptes((n - O_COMPTES) as usize),
     };
-    Ok(mener(s, g, t)?.then_some(g))
+    mener(s, g, t)
 }
 
 pub fn conclure(hw: Noyau, slot: u8, r: Result<Depot, Motif>) {

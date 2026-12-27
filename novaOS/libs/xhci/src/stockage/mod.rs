@@ -5,13 +5,14 @@
 //! Un support annonce ce qu'il veut : chaque longueur, chaque numéro et chaque
 //! adresse qui en vient est vérifié avant de servir. L'écriture n'est offerte
 //! que par [`depot::deposer`], dans un emplacement vierge de NOVALOGS, et par
-//! [`comptes::ecrire`], dans la partition des comptes ; aucune fonction publique
-//! n'écrit à une adresse choisie par l'appelant.
+//! [`comptes::ecrire`], dans la partition des comptes, et par [`fichiers::ecrire`],
+//! dans celle des fichiers ; aucune fonction publique n'écrit hors de ces partitions.
 use crate::Erreur;
 
 pub mod bot;
 pub mod comptes;
 pub mod depot;
+pub mod fichiers;
 pub mod novalogs;
 pub mod scsi;
 pub mod sha256;

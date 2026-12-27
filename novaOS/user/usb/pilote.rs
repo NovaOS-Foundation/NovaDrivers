@@ -220,9 +220,10 @@ struct Service {
     p: Pile<Noyau>,
     vues: u64,
     ouvert: Option<(Appareil, xhci::usb::Support)>,
-    /// Clé des comptes, gardée ouverte, et les ordres qui la visent.
+    /// Clé des comptes et des fichiers, gardée ouverte, et les ordres qui la visent. Le
+    /// noyau attend la fin de chacun avant d'en donner un autre de même nature.
     garde: Option<support::Garde>,
-    ordres: [u64; 2],
+    ordres: [u64; 3],
 }
 
 impl Service {
@@ -238,6 +239,7 @@ impl Service {
         match ordre & 0xff {
             O_JOURNAL => self.ordres[0] = ordre,
             n if n >= O_COMPTES && n < O_COMPTES + 2 => self.ordres[1] = ordre,
+            O_FICHIERS => self.ordres[2] = ordre,
             _ => {}
         }
         p.c.acquitter_interruption();
@@ -266,7 +268,7 @@ fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
     let mut c = Controleur::initialiser(hw)?;
     c.interruptions()?;
     c.hw.attendre_us(200_000);
-    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, garde: None, ordres: [0; 2] };
+    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, garde: None, ordres: [0; 3] };
     hw.avis(A_PRET, 0, s.p.c.cap.max_ports, s.p.c.cap.version as u64);
     loop {
         s.pas(REPOS_MS)?;
