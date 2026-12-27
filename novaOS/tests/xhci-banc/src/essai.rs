@@ -11,7 +11,7 @@ use xhci::usb::nom_classe;
 use xhci::{Appareil, Avis, Controleur, Erreur, Materiel, Pile, Politique};
 
 /// Le stockage n'est admis que par ce banc, pour exercer les transferts Bulk.
-const POLITIQUE: Politique = Politique { clavier_interne: false, admis: &[(8, 6, 0x50)], supports: false };
+const POLITIQUE: Politique = Politique { clavier_interne: false, admis: &[(8, 6, 0x50)], supports: false, cles: false };
 const BLOC: usize = 4096;
 const MAX_SUPPORTS: usize = 4;
 const DUREE_MAX_S: u64 = 600;
@@ -98,11 +98,14 @@ fn dire_avis(a: &Avis) {
             let quoi = match f {
                 Fonction::Hub => "hub",
                 Fonction::Clavier(_) => "clavier",
+                Fonction::Support(_) => "support",
+                Fonction::Cle(_) => "cle-de-securite",
                 Fonction::Autre(_) => "autre",
             };
             dire!(ecran::VERT, "NVXHCI2 arrivee slot={} port={} vitesse={} fonction={} classe={:02x}/{:02x}/{:02x} type=\"{}\"",
                 x.slot(), d.port, d.vitesse, quoi, c.0, c.1, c.2, nom_classe(c.0));
         }
+        Avis::DemandeSupport(x, d) => dire!(ecran::JAUNE, "NVXHCI2 demande_support slot={} port={}", x.slot(), d.port),
         Avis::Demande(x, d) => dire!(ecran::JAUNE, "NVXHCI2 demande slot={} port={}", x.slot(), d.port),
         Avis::EpreuveRequise(x, d) => dire!(ecran::JAUNE, "NVXHCI2 epreuve_requise slot={} port={}", x.slot(), d.port),
         Avis::Epreuve(x, e) => dire!(ecran::JAUNE, "NVXHCI2 epreuve slot={} etape={:?}", x.slot(), e),

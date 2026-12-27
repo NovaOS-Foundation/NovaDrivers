@@ -120,6 +120,8 @@ pub struct Pile<H: Materiel> {
     bloques: u64,
     a_voir: u64,
     verrouillee: bool,
+    /// Session verrouillée, mais une clé de sécurité est attendue : elle seule peut entrer.
+    cherche_cle: bool,
 }
 
 type Sortie<'a> = &'a mut dyn FnMut(Avis);
@@ -146,6 +148,7 @@ impl<H: Materiel> Pile<H> {
             bloques: 0,
             a_voir,
             verrouillee: false,
+            cherche_cle: false,
         }
     }
 
@@ -187,7 +190,7 @@ impl<H: Materiel> Pile<H> {
     /// Session verrouillée : aucun nouvel appareil. Ceux qui attendaient une
     /// décision sont retirés ; les appareils déjà admis continuent.
     pub fn verrouiller(&mut self, f: Sortie) -> Result<(), Erreur> {
-        self.verrouillee = true;
+        (self.verrouillee, self.cherche_cle) = (true, false);
         for s in 1..=MAX_SLOTS as u8 {
             if self.membres[s as usize].is_some_and(|m| !matches!(m.etat, Etat::Actif(_))) {
                 self.refuser_slot(s, f)?;
@@ -198,7 +201,20 @@ impl<H: Materiel> Pile<H> {
     /// Réexamine les ports occupés que le verrouillage avait écartés, comme
     /// après un branchement : rien n'est admis sans passer par la politique.
     pub fn deverrouiller(&mut self) {
-        self.verrouillee = false;
+        (self.verrouillee, self.cherche_cle) = (false, false);
+        self.revoir_ports();
+    }
+    /// Session verrouillée : laisse entrer une clé de sécurité, et rien d'autre. Les ports
+    /// que le verrou avait écartés sont revus pour elle.
+    pub fn chercher_cle(&mut self, oui: bool) {
+        if self.verrouillee && self.cherche_cle != oui {
+            self.cherche_cle = oui;
+            if oui {
+                self.revoir_ports();
+            }
+        }
+    }
+    fn revoir_ports(&mut self) {
         self.a_voir |= core::mem::take(&mut self.bloques);
         for h in self.hubs.iter_mut().flatten() {
             h.a_voir |= core::mem::take(&mut h.bloques);
@@ -377,7 +393,7 @@ impl<H: Materiel> Pile<H> {
             f(Avis::Echec(place, Erreur::Refus("surintensité")));
             return Ok(());
         }
-        if self.verrouillee {
+        if self.verrouillee && !self.cherche_cle {
             return Ok(());
         }
         self.c.hw.attendre_us(STABILITE_US);
@@ -416,7 +432,14 @@ impl<H: Materiel> Pile<H> {
         let slot = desc.slot;
         self.date += 1;
         let app = Appareil { slot, date: self.date };
-        let verdict = match self.politique.juger(&desc, self.situation()) {
+        let verdict = match self.reconnaitre_cle(&desc)? {
+            Some(_) if self.membres.iter().flatten().any(|m| matches!(m.etat, Etat::Actif(Fonction::Cle(_)))) => {
+                Verdict::Refuser("une seule clé de sécurité à la fois")
+            }
+            Some(i) => Verdict::Admettre(Fonction::Cle(i)),
+            None => self.politique.juger(&desc, self.situation()),
+        };
+        let verdict = match verdict {
             Verdict::Refuser(motif) => {
                 self.c.desactiver(slot)?;
                 f(Avis::Refus(place, desc, motif));
@@ -442,7 +465,7 @@ impl<H: Materiel> Pile<H> {
             Etat::Actif(x) => {
                 let r = match x {
                     Fonction::Hub => self.activer_hub(place, &desc, courant),
-                    Fonction::Clavier(i) | Fonction::Autre(i) => self.activer(&desc, i.endpoints()),
+                    Fonction::Clavier(i) | Fonction::Autre(i) | Fonction::Cle(i) => self.activer(&desc, i.endpoints()),
                     // Jamais admis d'office : ouvert par `ouvrir_support`.
                     Fonction::Support(_) => Err(Erreur::Refus("support sans accord")),
                 };
@@ -460,6 +483,21 @@ impl<H: Materiel> Pile<H> {
             _ => f(Avis::EpreuveRequise(app, desc)),
         }
         Ok(())
+    }
+
+    /// Interface FIDO d'une clé de sécurité, confirmée par son descripteur de rapport. Il ne
+    /// se lit qu'une fois l'appareil configuré. Aucun endpoint n'est ouvert : un clavier de
+    /// l'appareil reste muet. Une lecture manquée ne donne aucun droit.
+    fn reconnaitre_cle(&mut self, d: &Peripherique) -> Result<Option<Interface>, Erreur> {
+        let Some(i) = self.politique.candidate_cle(d).filter(|_| !self.verrouillee || self.cherche_cle) else { return Ok(None) };
+        let mut b = [0u8; usb::RAPPORT_MAX];
+        let r = self.c.configurer(d.slot, d.config.valeur)
+            .and_then(|()| self.c.controle(d.slot, usb::get_rapport_hid(i.numero, i.rapport), &mut b));
+        match r {
+            Ok(n) => Ok((n == i.rapport as usize && usb::rapport_fido(&b[..n])).then_some(i)),
+            Err(e) if e.fatale() => Err(e),
+            Err(_) => Ok(None),
+        }
     }
 
     /// Courant encore disponible pour un appareil à cette place (USB 2.0
@@ -653,7 +691,7 @@ impl<H: Materiel> Pile<H> {
             f(Avis::Echec(place, Erreur::Refus("surintensité")));
             return Ok(());
         }
-        if self.verrouillee {
+        if self.verrouillee && !self.cherche_cle {
             return Ok(());
         }
         self.c.hw.attendre_us(STABILITE_US);
@@ -858,7 +896,7 @@ impl<H: Materiel> Pile<H> {
     /// Slot d'un appareil admis hors hub et clavier, qui restent à la pile.
     fn confie(&self, a: Appareil, dci: u8) -> Result<u8, Erreur> {
         match self.membre(a)?.etat {
-            Etat::Actif(Fonction::Autre(i)) if i.endpoints().iter().any(|e| e.dci() == dci) => Ok(a.slot),
+            Etat::Actif(Fonction::Autre(i) | Fonction::Cle(i)) if i.endpoints().iter().any(|e| e.dci() == dci) => Ok(a.slot),
             Etat::Actif(Fonction::Support(s)) if s.voies().iter().any(|e| e.dci() == dci) => Ok(a.slot),
             _ => Err(Erreur::Refus("appareil ou endpoint non confié")),
         }

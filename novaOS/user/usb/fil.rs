@@ -39,6 +39,13 @@ pub const COMPTES_LIRE: u32 = 14;
 pub const FICHIERS_LIRE: u32 = 15;
 /// Mot de rang `detail` des pages lues, dans l'ordre.
 pub const FICHIERS_POSER: u32 = 16;
+/// Mot de rang `detail` de la demande que porte l'ordre `O_CLE` : sa longueur, puis elle.
+/// Elle va du service des comptes à la clé de sécurité ; ni le noyau ni le pilote ne la lisent.
+pub const CLE_LIRE: u32 = 17;
+/// Mot de rang `detail` de la réponse de la clé, dans l'ordre.
+pub const CLE_POSER: u32 = 18;
+pub const CLE_DEMANDE_MAX: usize = 2048;
+pub const CLE_REPONSE_MAX: usize = 4096;
 /// Pages au plus par demande.
 pub const FICHIERS_LOT: usize = 64;
 
@@ -73,6 +80,12 @@ pub const O_JOURNAL: u64 = 9;
 pub const O_COMPTES: u64 = 10;
 /// Lit ou écrit des pages de la partition des fichiers.
 pub const O_FICHIERS: u64 = 12;
+/// Porte une demande à la clé de sécurité, ou l'abandonne.
+pub const O_CLE: u64 = 13;
+pub const O_CLE_ANNULER: u64 = 14;
+/// Session verrouillée : examine les appareils nouveaux pour y trouver une clé de sécurité,
+/// et rien d'autre (`slot` = 1), ou cesse (0).
+pub const O_CLE_CHERCHER: u64 = 15;
 
 pub const A_PRET: u8 = 1;
 /// `valeur` = fonction << 24 | classe, sous-classe, protocole.
@@ -109,6 +122,10 @@ pub const A_COMPTES_ECRITS: u8 = 19;
 pub const A_FICHIERS: u8 = 20;
 /// Fin d'une demande sur les fichiers : même valeur que pour les comptes.
 pub const A_FICHIERS_FAITS: u8 = 21;
+/// Clé de sécurité prête. Elle ne tape rien : aucun accord n'est demandé.
+pub const A_CLE: u8 = 22;
+/// Fin d'un échange avec elle : longueur de la réponse, ou motif << 32.
+pub const A_CLE_FAITE: u8 = 23;
 
 /// Configuration remise au lancement.
 pub const MAGIE: u64 = u64::from_le_bytes(*b"NVUSB260");

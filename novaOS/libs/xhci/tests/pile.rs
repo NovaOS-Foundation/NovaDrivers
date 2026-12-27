@@ -8,7 +8,7 @@ use xhci::politique::{Etape, Fonction};
 use xhci::registres::*;
 use xhci::{Appareil, Avis, Controleur, Erreur, Pile, Politique};
 
-const STOCKAGE: Politique = Politique { clavier_interne: true, admis: &[(8, 6, 0x50)], supports: false };
+const STOCKAGE: Politique = Politique { clavier_interne: true, admis: &[(8, 6, 0x50)], supports: false, cles: false };
 
 fn pile(f: Faux, p: Politique) -> Pile<Faux> {
     match Controleur::initialiser(f) {
@@ -88,7 +88,7 @@ fn appareils_deja_derriere_un_hub_au_demarrage() {
 fn traducteur_herite_dans_la_branche() {
     let mut f = neuf();
     f.brancher(2, hub(4, HIGH));
-    let mut p = pile(f, Politique { clavier_interne: true, admis: &[], supports: false });
+    let mut p = pile(f, Politique { clavier_interne: true, admis: &[], supports: false, cles: false });
     vivre(&mut p);
     p.c.hw.sur_hub(2, 0, 4, Some(hub(4, FULL)));
     assert_eq!(arrivees(&vivre(&mut p)).len(), 1);
@@ -636,4 +636,104 @@ fn sans_accord_exterieur_l_appelant_ne_juge_rien() {
     let mut p = pile(f, Politique::ordinaire(false));
     let k = epreuve(&vivre(&mut p)).unwrap();
     assert!(p.faire_juger(k, &mut |_| {}).is_err() && p.admettre(k, &mut |_| {}).is_err());
+}
+
+// --- Clé de sécurité ----------------------------------------------------------
+
+const CLES: Politique = Politique { cles: true, ..Politique::ordinaire(true) };
+const ENTREE: u8 = 9; // 0x84
+const SORTIE: u8 = 8; // 0x04
+
+#[test]
+fn cle_de_securite_ouverte_sans_son_clavier() {
+    let mut f = neuf();
+    f.brancher(1, yubikey());
+    let mut p = pile(f, CLES);
+    let v = vivre(&mut p);
+    let a = arrivees(&v)[0];
+    assert!(v.iter().any(|a| matches!(a, Avis::Arrivee(_, _, Fonction::Cle(i)) if i.numero == 1)));
+    assert!(demande(&v).is_none() && epreuve(&v).is_none());
+    // Une clé piégée tape sur son clavier : personne ne l'écoute.
+    assert!(taper(&mut p, 1, 0x04).is_empty());
+    for dci in [3, 4, 5, 7] {
+        assert!(p.recevoir(a, dci, 8).is_err(), "endpoint {dci}");
+    }
+    p.recevoir(a, ENTREE, 64).unwrap();
+    p.emettre(a, SORTIE, &[7; 64]).unwrap();
+    p.c.hw.donner(1, 0, 0x84, &[9; 64]);
+    vivre(&mut p);
+    let mut b = [0; 64];
+    assert_eq!((p.recolter(a, ENTREE, &mut b), b), (Some(Ok(64)), [9; 64]));
+    assert_eq!(p.c.hw.app(1, 0).unwrap().recus, [7; 64]);
+    p.c.hw.debrancher(1);
+    assert_eq!(departs(&vivre(&mut p)), [a]);
+}
+
+#[test]
+fn cle_de_securite_douteuse_jugee_comme_un_clavier() {
+    let rapports: [&[u8]; 6] = [
+        &[],
+        // Souris, puis une seconde collection cachée après celle de la clé.
+        &[0x05, 1, 0x09, 2, 0xa1, 1, 0xc0],
+        &[0x06, 0xd0, 0xf1, 0x09, 1, 0xa1, 1, 0xc0, 0x05, 1, 0x09, 6, 0xa1, 1, 0xc0],
+        &[0x06, 0xd0, 0xf1, 0x09, 1, 0xa1, 1],
+        &[0x06, 0xd0, 0xf1, 0x09, 1, 0xa1, 1, 0xc0, 0xc0],
+        &[0xfe, 0xd0, 0xf1, 0x09, 1, 0xa1, 1, 0xc0],
+    ];
+    for r in rapports {
+        let mut y = yubikey();
+        y.config[9 + 25 + 9 + 7] = r.len() as u8;
+        y.rapport = r.to_vec();
+        let mut f = neuf();
+        f.brancher(1, y);
+        let v = vivre(&mut pile(f, CLES));
+        assert!(arrivees(&v).is_empty() && demande(&v).is_some(), "{r:02x?}");
+    }
+    // Rapport plus court qu'annoncé, ou refusé.
+    for faute in 0..2 {
+        let mut y = yubikey();
+        if faute == 0 { y.rapport.pop(); } else { y.stall = Some((6, 0x22)); }
+        let mut f = neuf();
+        f.brancher(1, y);
+        let v = vivre(&mut pile(f, CLES));
+        assert!(arrivees(&v).is_empty() && demande(&v).is_some());
+    }
+}
+
+#[test]
+fn une_seule_cle_de_securite_a_la_fois() {
+    let mut f = neuf();
+    f.brancher(1, yubikey());
+    f.brancher(2, yubikey());
+    let mut p = pile(f, CLES);
+    let v = vivre(&mut p);
+    assert_eq!((arrivees(&v).len(), refus(&v)), (1, vec!["une seule clé de sécurité à la fois"]));
+    p.c.hw.debrancher(1);
+    p.c.hw.debrancher(2);
+    vivre(&mut p);
+    p.c.hw.brancher(2, yubikey());
+    assert_eq!(arrivees(&vivre(&mut p)).len(), 1);
+}
+
+#[test]
+fn session_verrouillee_n_accepte_qu_une_cle_attendue() {
+    let mut p = pile(neuf(), CLES);
+    vivre(&mut p);
+    p.verrouiller(&mut |_| ()).unwrap();
+    p.c.hw.brancher(1, yubikey());
+    p.c.hw.brancher(2, clavier());
+    assert!(vivre(&mut p).is_empty(), "rien n'est examiné");
+    p.chercher_cle(true);
+    let v = vivre(&mut p);
+    assert_eq!(arrivees(&v).len(), 1);
+    assert!(demande(&v).is_none(), "le clavier reste dehors");
+    p.chercher_cle(false);
+    p.c.hw.debrancher(1);
+    vivre(&mut p);
+    p.c.hw.brancher(1, yubikey());
+    assert!(arrivees(&vivre(&mut p)).is_empty());
+    // Déverrouillée : le clavier est enfin demandé.
+    p.deverrouiller();
+    let v = vivre(&mut p);
+    assert!(arrivees(&v).len() == 1 && demande(&v).is_some());
 }

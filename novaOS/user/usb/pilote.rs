@@ -15,6 +15,8 @@ mod fil;
 #[allow(dead_code)]
 #[path = "../storage/runtime.rs"]
 mod runtime;
+#[path = "cle.rs"]
+mod cle;
 #[path = "support.rs"]
 mod support;
 #[cfg(pilote_hostile)]
@@ -129,6 +131,7 @@ fn traiter(hw: Noyau, a: Avis) -> Result<(), Erreur> {
                 Fonction::Clavier(_) => 2,
                 Fonction::Autre(_) => 3,
                 Fonction::Support(s) => 3 + s.uas as u64,
+                Fonction::Cle(_) => 5,
             };
             hw.avis(A_ARRIVEE, x.slot(), d.port, f << 24 | classe(&d));
         }
@@ -199,6 +202,7 @@ fn obeir(p: &mut Pile<Noyau>, ordre: u64, b: &mut Boite) -> Result<bool, Erreur>
                 return Err(e);
             }
         }
+        O_CLE_CHERCHER => p.chercher_cle(ordre >> 8 & 1 != 0),
         O_BILAN => {
             let a = p.c.anomalies;
             let m = |x: u32| x.min(0xffff) as u64;
@@ -224,6 +228,7 @@ struct Service {
     /// noyau attend la fin de chacun avant d'en donner un autre de même nature.
     garde: Option<support::Garde>,
     ordres: [u64; 3],
+    cle: cle::Lecteur,
 }
 
 impl Service {
@@ -240,6 +245,8 @@ impl Service {
             O_JOURNAL => self.ordres[0] = ordre,
             n if n >= O_COMPTES && n < O_COMPTES + 2 => self.ordres[1] = ordre,
             O_FICHIERS => self.ordres[2] = ordre,
+            O_CLE => self.cle.commencer(hw),
+            O_CLE_ANNULER => self.cle.annuler(),
             _ => {}
         }
         p.c.acquitter_interruption();
@@ -251,10 +258,12 @@ impl Service {
                 self.ouvert = Some((*x, *i));
             }
             traiter(hw, *a)?;
+            self.cle.suivre(hw, a);
         }
         if b.perdu {
             return Err(Erreur::Refus("avis perdus"));
         }
+        actif |= self.cle.pas(p)?;
         // Une interruption arrivée depuis le dernier compte écourte l'attente.
         self.vues = hw.appel(ATTENDRE, if actif { 0 } else { repos_ms }, self.vues);
         Ok(())
@@ -264,11 +273,11 @@ impl Service {
 fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
     hw.base = hw.appel(BASE, 0, 0);
     // Accord extérieur : le noyau répond à chaque demande de clavier.
-    let politique = Politique { supports: true, ..Politique::ordinaire(true) };
+    let politique = Politique { supports: true, cles: true, ..Politique::ordinaire(true) };
     let mut c = Controleur::initialiser(hw)?;
     c.interruptions()?;
     c.hw.attendre_us(200_000);
-    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, garde: None, ordres: [0; 3] };
+    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, garde: None, ordres: [0; 3], cle: cle::Lecteur::neuf() };
     hw.avis(A_PRET, 0, s.p.c.cap.max_ports, s.p.c.cap.version as u64);
     loop {
         s.pas(REPOS_MS)?;

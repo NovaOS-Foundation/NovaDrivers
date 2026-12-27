@@ -31,6 +31,8 @@ pub struct FauxPeripherique {
     pub residu_faux: u32,
     /// Réponses à GET_DESCRIPTOR(Configuration) après la première lecture.
     pub config_seconde: Option<Vec<u8>>,
+    /// Descripteur de rapport HID.
+    pub rapport: Vec<u8>,
 }
 
 #[derive(Clone, Default)]
@@ -66,7 +68,26 @@ pub fn clavier() -> FauxPeripherique {
     config.extend_from_slice(&[9, 4, 0, 0, 1, 3, 1, 1, 0]);
     config.extend_from_slice(&[9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0]);
     config.extend_from_slice(&[7, 5, 0x81, 3, 8, 0, 10]);
-    FauxPeripherique { vitesse: 1, device, config, stall: None, hub: None, entrees: vec![], recus: vec![], residu_faux: 0, config_seconde: None }
+    FauxPeripherique { vitesse: 1, device, config, stall: None, hub: None, entrees: vec![], recus: vec![], residu_faux: 0, config_seconde: None, rapport: vec![] }
+}
+
+/// Page F1D0, usage 1, une entrée et une sortie de 64 octets.
+pub const RAPPORT_FIDO: [u8; 34] = [
+    0x06, 0xd0, 0xf1, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x20, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x40, 0x81, 0x02, 0x09, 0x21, 0x15, 0x00,
+    0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x40, 0x91, 0x02, 0xc0,
+];
+/// Clé de sécurité composite, comme une YubiKey 5 : clavier, FIDO, carte à puce.
+pub fn yubikey() -> FauxPeripherique {
+    let mut device = clavier().device;
+    (device[7], device[8], device[9], device[10], device[11]) = (64, 0x50, 0x10, 0x07, 0x04);
+    let mut c = vec![9, 2, 0, 0, 3, 1, 0, 0x80, 15];
+    c.extend([9, 4, 0, 0, 1, 3, 1, 1, 0, 9, 0x21, 0x10, 1, 0, 1, 0x22, 71, 0, 7, 5, 0x81, 3, 8, 0, 10]);
+    c.extend([9, 4, 1, 0, 2, 3, 0, 0, 0, 9, 0x21, 0x10, 1, 0, 1, 0x22, 34, 0, 7, 5, 0x04, 3, 64, 0, 2, 7, 5, 0x84, 3, 64, 0, 2]);
+    c.extend([9, 4, 2, 0, 3, 0x0b, 0, 0, 0, 54, 0x21]);
+    c.extend([0; 52]);
+    c.extend([7, 5, 0x02, 2, 64, 0, 0, 7, 5, 0x82, 2, 64, 0, 0, 7, 5, 0x83, 3, 8, 0, 32]);
+    c[2] = c.len() as u8;
+    FauxPeripherique { device, config: c, rapport: RAPPORT_FIDO.to_vec(), ..clavier() }
 }
 
 pub fn stockage() -> FauxPeripherique {
@@ -75,7 +96,7 @@ pub fn stockage() -> FauxPeripherique {
     config.extend_from_slice(&[9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
     config.extend_from_slice(&[7, 5, 0x81, 2, 0, 2, 0]);
     config.extend_from_slice(&[7, 5, 0x02, 2, 0, 2, 0]);
-    FauxPeripherique { vitesse: 3, device, config, stall: None, hub: None, entrees: vec![], recus: vec![], residu_faux: 0, config_seconde: None }
+    FauxPeripherique { vitesse: 3, device, config, stall: None, hub: None, entrees: vec![], recus: vec![], residu_faux: 0, config_seconde: None, rapport: vec![] }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -624,6 +645,7 @@ impl Faux {
                 }
                 per.config.clone()
             }
+            (0x81, 6, 0x22) => per.rapport.clone(),
             (0x80, 0, _) => vec![per.hub.as_ref().is_some_and(|h| h.autonome) as u8, 0],
             (0x02, 1, _) => {
                 self.journal.push(format!("CLEAR_HALT {:#x}", p[4]));

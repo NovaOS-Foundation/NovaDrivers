@@ -13,6 +13,9 @@ pub enum Fonction {
     Clavier(Interface),
     Autre(Interface),
     Support(Support),
+    /// Clé de sécurité : sa seule interface FIDO. Son clavier et sa carte à puce, s'il
+    /// y en a, ne sont jamais ouverts.
+    Cle(Interface),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,11 +46,23 @@ pub struct Politique {
     pub admis: &'static [(u8, u8, u8)],
     /// Clés et disques proposés à l'utilisateur ; refusés sinon.
     pub supports: bool,
+    /// Clés de sécurité FIDO ouvertes d'elles-mêmes : elles ne tapent rien, et répondent
+    /// seulement à ce qu'on leur demande.
+    pub cles: bool,
 }
 
 impl Politique {
     pub const fn ordinaire(clavier_interne: bool) -> Self {
-        Self { clavier_interne, admis: &[], supports: false }
+        Self { clavier_interne, admis: &[], supports: false, cles: false }
+    }
+
+    /// Interface à confirmer par son descripteur de rapport. Un hub n'en a pas.
+    pub fn candidate_cle(&self, p: &Peripherique) -> Option<Interface> {
+        let l = p.interfaces.liste();
+        if !self.cles || p.device.classe == usb::CLASSE_HUB || l.iter().any(|i| matches!(i.classe, usb::CLASSE_HUB | usb::CLASSE_STOCKAGE)) {
+            return None;
+        }
+        l.iter().find(|i| i.candidate_cle()).copied()
     }
 
     pub fn juger(&self, p: &Peripherique, s: Situation) -> Verdict {

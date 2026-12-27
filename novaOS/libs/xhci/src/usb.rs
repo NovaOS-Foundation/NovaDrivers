@@ -146,6 +146,8 @@ pub struct Interface {
     pub classe: u8,
     pub sous_classe: u8,
     pub protocole: u8,
+    /// Octets du descripteur de rapport HID annoncé, ou zéro.
+    pub rapport: u16,
     pub endpoints: [Endpoint; MAX_ENDPOINTS],
     pub nb: usize,
 }
@@ -162,6 +164,13 @@ impl Interface {
             }
             _ => None,
         }
+    }
+    /// Candidate au rôle de clé de sécurité (CTAPHID, CTAP 2.1 §11.2) : une entrée puis une
+    /// sortie Interrupt de 64 octets. Seul son descripteur de rapport le confirme.
+    pub fn candidate_cle(&self) -> bool {
+        let voies = |e: &Endpoint| e.type_ == EP_INTERRUPT && e.mps == 64;
+        self.triplet() == HID_SANS_BOOT && (1..=RAPPORT_MAX).contains(&(self.rapport as usize))
+            && matches!(self.endpoints(), [a, b] if voies(a) && voies(b) && a.entrant() != b.entrant())
     }
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints[..self.nb]
@@ -214,6 +223,12 @@ pub fn interfaces(b: &[u8], vitesse: u8) -> Option<Interfaces> {
                     r.liste[r.nb] = Interface { numero: d[2], classe: d[5], sous_classe: d[6], protocole: d[7], ..Default::default() };
                     courante = Some(r.nb);
                     r.nb += 1;
+                }
+            }
+            // Un seul descripteur de classe : son annonce tient en neuf octets.
+            DESC_HID if d.len() >= 9 && d[6] == DESC_RAPPORT => {
+                if let Some(i) = courante {
+                    r.liste[i].rapport = u16::from_le_bytes([d[7], d[8]]);
                 }
             }
             DESC_ENDPOINT => {
@@ -414,6 +429,52 @@ pub fn set_protocol_boot(interface: u8) -> [u8; 8] {
 }
 pub fn set_idle(interface: u8) -> [u8; 8] {
     [0x21, 0x0a, 0, 0, interface, 0, 0, 0]
+}
+
+// --- Clé de sécurité FIDO (HID 1.11 §6.2.2, CTAP 2.1 §11.2.8.2) -------------------
+
+pub const HID_SANS_BOOT: (u8, u8, u8) = (3, 0, 0);
+const DESC_HID: u8 = 0x21;
+const DESC_RAPPORT: u8 = 0x22;
+/// Celui d'une clé de sécurité tient en une quarantaine d'octets.
+pub const RAPPORT_MAX: usize = 256;
+
+pub fn get_rapport_hid(interface: u8, longueur: u16) -> [u8; 8] {
+    let l = longueur.to_le_bytes();
+    [0x81, GET_DESCRIPTOR, 0, DESC_RAPPORT, interface, 0, l[0], l[1]]
+}
+/// Vrai si le descripteur entier ne décrit qu'une clé FIDO : une seule collection
+/// d'application, d'usage 1 sur la page F1D0.
+pub fn rapport_fido(b: &[u8]) -> bool {
+    let (mut page, mut usage, mut profondeur, mut vues) = (0u32, 0u32, 0u32, 0u32);
+    let mut o = 0;
+    while o < b.len() {
+        // Un élément long (0xFE) n'a pas d'usage défini par la norme.
+        let n = [0, 1, 2, 4][(b[o] & 3) as usize];
+        let Some(d) = b.get(o + 1..o + 1 + n).filter(|_| b[o] != 0xfe) else { return false };
+        let v = d.iter().rev().fold(0u32, |v, &x| v << 8 | x as u32);
+        match b[o] & 0xfc {
+            0x04 => page = v,
+            0x08 if n == 4 => (page, usage) = (v >> 16, v & 0xffff),
+            0x08 => usage = v,
+            0xa0 => {
+                if profondeur == 0 {
+                    vues += 1;
+                    if (page, usage, v) != (0xf1d0, 1, 1) {
+                        return false;
+                    }
+                }
+                profondeur += 1;
+            }
+            0xc0 => match profondeur.checked_sub(1) {
+                Some(p) => profondeur = p,
+                None => return false,
+            },
+            _ => {}
+        }
+        o += 1 + n;
+    }
+    profondeur == 0 && vues == 1
 }
 
 pub fn nom_classe(c: u8) -> &'static str {
