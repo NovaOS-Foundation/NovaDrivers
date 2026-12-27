@@ -84,7 +84,8 @@ pub fn yubikey() -> FauxPeripherique {
     c.extend([9, 4, 0, 0, 1, 3, 1, 1, 0, 9, 0x21, 0x10, 1, 0, 1, 0x22, 71, 0, 7, 5, 0x81, 3, 8, 0, 10]);
     c.extend([9, 4, 1, 0, 2, 3, 0, 0, 0, 9, 0x21, 0x10, 1, 0, 1, 0x22, 34, 0, 7, 5, 0x04, 3, 64, 0, 2, 7, 5, 0x84, 3, 64, 0, 2]);
     c.extend([9, 4, 2, 0, 3, 0x0b, 0, 0, 0, 54, 0x21]);
-    c.extend([0; 52]);
+    // Commandes courtes et longues (dwFeatures).
+    c.extend((0..52).map(|i| if i == 40 { 4 } else { 0 }));
     c.extend([7, 5, 0x02, 2, 64, 0, 0, 7, 5, 0x82, 2, 64, 0, 0, 7, 5, 0x83, 3, 8, 0, 32]);
     c[2] = c.len() as u8;
     FauxPeripherique { device, config: c, rapport: RAPPORT_FIDO.to_vec(), ..clavier() }

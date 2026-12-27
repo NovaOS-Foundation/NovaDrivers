@@ -465,7 +465,9 @@ impl<H: Materiel> Pile<H> {
             Etat::Actif(x) => {
                 let r = match x {
                     Fonction::Hub => self.activer_hub(place, &desc, courant),
-                    Fonction::Clavier(i) | Fonction::Autre(i) | Fonction::Cle(i) => self.activer(&desc, i.endpoints()),
+                    Fonction::Clavier(i) | Fonction::Autre(i) => self.activer(&desc, i.endpoints()),
+                    Fonction::Cle(i) => self.activer(&desc, i.endpoints())
+                        .and_then(|()| desc.interfaces.carte().iter().flatten().try_for_each(|e| self.c.ouvrir_endpoint(slot, e))),
                     // Jamais admis d'office : ouvert par `ouvrir_support`.
                     Fonction::Support(_) => Err(Erreur::Refus("support sans accord")),
                 };
@@ -897,6 +899,7 @@ impl<H: Materiel> Pile<H> {
     fn confie(&self, a: Appareil, dci: u8) -> Result<u8, Erreur> {
         match self.membre(a)?.etat {
             Etat::Actif(Fonction::Autre(i) | Fonction::Cle(i)) if i.endpoints().iter().any(|e| e.dci() == dci) => Ok(a.slot),
+            Etat::Actif(Fonction::Cle(_)) if self.membre(a)?.desc.interfaces.carte().iter().flatten().any(|e| e.dci() == dci) => Ok(a.slot),
             Etat::Actif(Fonction::Support(s)) if s.voies().iter().any(|e| e.dci() == dci) => Ok(a.slot),
             _ => Err(Erreur::Refus("appareil ou endpoint non confié")),
         }
@@ -915,6 +918,11 @@ impl<H: Materiel> Pile<H> {
             Ok(s) => self.c.recolter(s, dci, lecture),
             Err(e) => Some(Err(e)),
         }
+    }
+    /// Efface les octets d'un endpoint au repos : ils ont porté un secret en clair.
+    pub fn oublier(&mut self, a: Appareil, dci: u8) -> Result<(), Erreur> {
+        let s = self.confie(a, dci)?;
+        self.c.oublier(s, dci)
     }
     /// Annule un transfert ou répare un endpoint arrêté.
     pub fn relancer(&mut self, a: Appareil, dci: u8, rearmer: bool) -> Result<(), Erreur> {

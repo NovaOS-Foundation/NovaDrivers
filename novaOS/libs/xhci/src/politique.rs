@@ -13,8 +13,8 @@ pub enum Fonction {
     Clavier(Interface),
     Autre(Interface),
     Support(Support),
-    /// Clé de sécurité : sa seule interface FIDO. Son clavier et sa carte à puce, s'il
-    /// y en a, ne sont jamais ouverts.
+    /// Clé de sécurité : son interface FIDO. Sa carte à puce est ouverte aussi, si elle en
+    /// a une (`Interfaces::carte`). Son clavier ne l'est jamais.
     Cle(Interface),
 }
 

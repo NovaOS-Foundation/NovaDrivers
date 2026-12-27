@@ -1014,6 +1014,16 @@ impl<H: Materiel> Controleur<H> {
         })
     }
 
+    /// Efface le tampon d'un endpoint au repos.
+    pub fn oublier(&mut self, slot: u8, dci: u8) -> Result<(), Erreur> {
+        let ep = self.ep(slot, dci)?;
+        if matches!(ep.etat, EtatEp::EnVol(..)) {
+            return Err(Erreur::Refus("endpoint occupé"));
+        }
+        ep.tampon.effacer();
+        Ok(())
+    }
+
     /// Rend un endpoint au repos, quel que soit son état : transfert annulé,
     /// Stall ou erreur de transaction. Le tampon n'est plus lu ni écrit au
     /// retour. `rearmer` efface aussi l'arrêt côté appareil.

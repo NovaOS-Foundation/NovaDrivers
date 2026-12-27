@@ -41,6 +41,7 @@ pub const FICHIERS_LIRE: u32 = 15;
 pub const FICHIERS_POSER: u32 = 16;
 /// Mot de rang `detail` de la demande que porte l'ordre `O_CLE` : sa longueur, puis elle.
 /// Elle va du service des comptes à la clé de sécurité ; ni le noyau ni le pilote ne la lisent.
+/// Une demande qui commence par zéro va à la carte à puce de la clé, les autres à FIDO.
 pub const CLE_LIRE: u32 = 17;
 /// Mot de rang `detail` de la réponse de la clé, dans l'ordre.
 pub const CLE_POSER: u32 = 18;

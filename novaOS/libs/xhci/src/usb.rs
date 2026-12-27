@@ -148,6 +148,8 @@ pub struct Interface {
     pub protocole: u8,
     /// Octets du descripteur de rapport HID annoncé, ou zéro.
     pub rapport: u16,
+    /// Carte à puce qui échange des commandes entières (CCID 1.1 §5.1, dwFeatures).
+    pub apdu: bool,
     pub endpoints: [Endpoint; MAX_ENDPOINTS],
     pub nb: usize,
 }
@@ -172,6 +174,14 @@ impl Interface {
         self.triplet() == HID_SANS_BOOT && (1..=RAPPORT_MAX).contains(&(self.rapport as usize))
             && matches!(self.endpoints(), [a, b] if voies(a) && voies(b) && a.entrant() != b.entrant())
     }
+    /// Entrée et sortie Bulk d'une carte à puce, sans son endpoint d'annonces.
+    pub fn carte(&self) -> Option<[Endpoint; 2]> {
+        let voie = |entrant| self.endpoints().iter().copied().find(|e| e.type_ == EP_BULK && e.entrant() == entrant);
+        if self.triplet() != (CLASSE_CARTE, 0, 0) || !self.apdu {
+            return None;
+        }
+        Some([voie(true)?, voie(false)?])
+    }
     pub fn endpoints(&self) -> &[Endpoint] {
         &self.endpoints[..self.nb]
     }
@@ -185,6 +195,9 @@ pub struct Interfaces {
 impl Interfaces {
     pub fn liste(&self) -> &[Interface] {
         &self.liste[..self.nb]
+    }
+    pub fn carte(&self) -> Option<[Endpoint; 2]> {
+        self.liste().iter().find_map(Interface::carte)
     }
 }
 
@@ -223,6 +236,12 @@ pub fn interfaces(b: &[u8], vitesse: u8) -> Option<Interfaces> {
                     r.liste[r.nb] = Interface { numero: d[2], classe: d[5], sous_classe: d[6], protocole: d[7], ..Default::default() };
                     courante = Some(r.nb);
                     r.nb += 1;
+                }
+            }
+            DESC_CCID if d.len() == 54 && courante.is_some_and(|i| r.liste[i].classe == CLASSE_CARTE) => {
+                if let Some(i) = courante {
+                    // Commandes courtes, ou courtes et longues.
+                    r.liste[i].apdu = d[42] & 6 != 0;
                 }
             }
             // Un seul descripteur de classe : son annonce tient en neuf octets.
@@ -435,6 +454,9 @@ pub fn set_idle(interface: u8) -> [u8; 8] {
 
 pub const HID_SANS_BOOT: (u8, u8, u8) = (3, 0, 0);
 const DESC_HID: u8 = 0x21;
+/// Carte à puce : même numéro de descripteur, autre longueur.
+const CLASSE_CARTE: u8 = 0x0b;
+const DESC_CCID: u8 = 0x21;
 const DESC_RAPPORT: u8 = 0x22;
 /// Celui d'une clé de sécurité tient en une quarantaine d'octets.
 pub const RAPPORT_MAX: usize = 256;

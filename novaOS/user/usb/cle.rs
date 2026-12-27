@@ -1,126 +1,73 @@
 // SPDX-License-Identifier: MIT
-//! Clé de sécurité : porte à son interface FIDO les demandes du service des comptes, sans
-//! bloquer les claviers. Le pilote voit passer des octets, dont aucun n'est un secret en
-//! clair : la clé et le service chiffrent entre eux.
+//! Clé de sécurité : porte à son interface FIDO ou à sa carte à puce les demandes du service
+//! des comptes, sans bloquer les claviers. Le pilote voit passer des octets. Ceux de FIDO
+//! sont chiffrés entre la clé et le service. Ceux de la carte à puce ne le sont pas : le
+//! code PIN y passe en clair, tout tampon est donc effacé sitôt lu.
 use super::{Noyau, cause, fil::*};
-use xhci::cle::{Echange, Motif, PAQUET, Suite};
+use xhci::cle::{self, Motif, PAQUET, Suite};
 use xhci::politique::Fonction;
-use xhci::{Appareil, Avis, Erreur, Pile};
+use xhci::usb::Endpoint;
+use xhci::{Appareil, Avis, Erreur, Pile, carte};
 
 /// Une clé qui travaille le dit dix fois par seconde.
 const SILENCE_MS: u64 = 3000;
+/// Une carte qui fabrique une clé peut se taire plus longtemps.
+const SILENCE_CARTE_MS: u64 = 15_000;
 /// Un toucher attendu compris.
 const DUREE_MS: u64 = 60_000;
 
-pub struct Lecteur {
-    /// Clé branchée, ses endpoints d'entrée et de sortie.
-    cle: Option<(Appareil, u8, u8)>,
-    echange: Echange,
-    lecture: bool,
-    envoi: bool,
-    debut: u64,
-    entendue: u64,
+/// Ce qu'un protocole met sur ses deux endpoints.
+trait Protocole {
+    /// Rend la longueur du message, zéro s'il n'y a rien à envoyer.
+    fn a_emettre(&mut self, m: &mut [u8; carte::MESSAGE_MAX]) -> usize;
+    fn recevoir(&mut self, p: &[u8], fin: bool) -> Suite;
+}
+impl Protocole for cle::Echange {
+    fn a_emettre(&mut self, m: &mut [u8; carte::MESSAGE_MAX]) -> usize {
+        cle::Echange::a_emettre(self).map_or(0, |p| {
+            m[..PAQUET].copy_from_slice(&p);
+            PAQUET
+        })
+    }
+    fn recevoir(&mut self, p: &[u8], _: bool) -> Suite {
+        p.try_into().map_or(Suite::Echec(Motif::Trame), |p| cle::Echange::recevoir(self, p))
+    }
+}
+impl Protocole for carte::Echange {
+    fn a_emettre(&mut self, m: &mut [u8; carte::MESSAGE_MAX]) -> usize {
+        carte::Echange::a_emettre(self, m)
+    }
+    fn recevoir(&mut self, p: &[u8], fin: bool) -> Suite {
+        carte::Echange::recevoir(self, p, fin)
+    }
 }
 
-impl Lecteur {
-    pub const fn neuf() -> Self {
-        Self { cle: None, echange: Echange::neuf(), lecture: false, envoi: false, debut: 0, entendue: 0 }
+/// Endpoints d'une interface, et leurs transferts en vol.
+#[derive(Clone, Copy)]
+struct Voie {
+    entree: u8,
+    sortie: u8,
+    paquet: usize,
+    lecture: bool,
+    envoi: bool,
+}
+impl Voie {
+    fn neuve(e: &[Endpoint]) -> Self {
+        let (e, s) = if e[0].entrant() { (e[0], e[1]) } else { (e[1], e[0]) };
+        Self { entree: e.dci(), sortie: s.dci(), paquet: usize::from(e.mps).min(carte::PAQUET_MAX), lecture: false, envoi: false }
     }
-    /// Arrivée et départ de la clé. Un départ termine l'échange en cours.
-    pub fn suivre(&mut self, hw: Noyau, a: &Avis) {
-        match a {
-            Avis::Arrivee(x, d, Fonction::Cle(i)) => {
-                let [a, b] = [i.endpoints()[0], i.endpoints()[1]];
-                let (entree, sortie) = if a.entrant() { (a, b) } else { (b, a) };
-                self.cle = Some((*x, entree.dci(), sortie.dci()));
-                (self.lecture, self.envoi) = (false, false);
-                hw.avis(A_CLE, x.slot(), d.port, 0);
-            }
-            Avis::Depart(x) if self.cle.is_some_and(|(c, ..)| c == *x) => {
-                self.finir(hw, Err(Motif::Partie));
-                self.cle = None;
-            }
-            _ => {}
-        }
-    }
-    pub fn commencer(&mut self, hw: Noyau) {
-        let n = hw.appel(CLE_LIRE, 0, 0) as usize;
-        let alea = hw.appel(HEURE, 0, 0);
-        let pose = self.echange.commencer(alea ^ n as u64 ^ 0x4e6f_7661, n, |b| {
-            for (rang, mot) in b.chunks_mut(8).enumerate() {
-                mot.copy_from_slice(&hw.appel(CLE_LIRE, rang as u32 + 1, 0).to_le_bytes()[..mot.len()]);
-            }
-            true
-        });
-        (self.debut, self.entendue) = (alea, alea);
-        if !pose || self.cle.is_none() {
-            self.rendre(hw, Err(if pose { Motif::Partie } else { Motif::Trame }));
-        }
-    }
-    pub fn annuler(&mut self) {
-        self.echange.annuler();
-    }
-    fn finir(&mut self, hw: Noyau, r: Result<usize, Motif>) {
-        if self.echange.en_cours() {
-            self.rendre(hw, r);
-        }
-    }
-    fn rendre(&mut self, hw: Noyau, r: Result<usize, Motif>) {
-        let valeur = match r {
-            Ok(n) => {
-                for (rang, mot) in self.echange.reponse().chunks(8).enumerate() {
-                    let mut m = [0; 8];
-                    m[..mot.len()].copy_from_slice(mot);
-                    hw.appel(CLE_POSER, rang as u32, u64::from_le_bytes(m));
-                }
-                n as u64
-            }
-            Err(m) => (m as u64) << 32,
-        };
-        self.echange.oublier();
-        hw.avis(A_CLE_FAITE, self.cle.map_or(0, |(c, ..)| c.slot()), 0, valeur);
-    }
-
-    /// Fait avancer l'échange. Vrai si quelque chose a bougé.
-    pub fn pas(&mut self, p: &mut Pile<Noyau>) -> Result<bool, Erreur> {
-        let Some((cle, entree, sortie)) = self.cle.filter(|_| self.echange.en_cours()) else { return Ok(false) };
-        let hw = p.c.hw;
-        let r = self.echanger(p, cle, entree, sortie);
-        let (bouge, issue) = match r {
-            Ok(x) => x,
-            Err(e) if e.fatale() => return Err(e),
-            Err(e) => {
-                hw.avis(A_INCIDENT, cle.slot(), 0, cause(&e));
-                // Endpoints remis au repos ; s'ils ne le peuvent pas, la clé est à rebrancher.
-                let remise = p.relancer(cle, entree, true).and_then(|()| p.relancer(cle, sortie, true));
-                (self.lecture, self.envoi) = (false, false);
-                if let Err(e) = remise && e.fatale() {
-                    return Err(e);
-                }
-                (true, Some(Err(Motif::Partie)))
-            }
-        };
-        let maintenant = hw.appel(HEURE, 0, 0);
-        if bouge {
-            self.entendue = maintenant;
-        }
-        let tard = maintenant - self.entendue > SILENCE_MS || maintenant - self.debut > DUREE_MS;
-        if let Some(r) = issue.or(tard.then_some(Err(Motif::Delai))) {
-            self.rendre(hw, r);
-        }
-        Ok(bouge)
-    }
-    fn echanger(&mut self, p: &mut Pile<Noyau>, cle: Appareil, entree: u8, sortie: u8) -> Result<(bool, Option<Result<usize, Motif>>), Erreur> {
+    /// Vrai si quelque chose a bougé, et l'issue de l'échange s'il est fini.
+    fn avancer(&mut self, x: &mut impl Protocole, p: &mut Pile<Noyau>, cle: Appareil) -> Result<(bool, Option<Result<usize, Motif>>), Erreur> {
         let mut bouge = false;
         if self.lecture {
-            let mut b = [0; PAQUET];
-            if let Some(r) = p.recolter(cle, entree, &mut b) {
+            let mut b = [0; carte::PAQUET_MAX];
+            if let Some(r) = p.recolter(cle, self.entree, &mut b) {
                 self.lecture = false;
                 bouge = true;
-                if r? != PAQUET {
-                    return Ok((true, Some(Err(Motif::Trame))));
-                }
-                match self.echange.recevoir(&b) {
+                let n = r?;
+                let s = x.recevoir(&b[..n], n < self.paquet);
+                effacer(&mut b[..n]);
+                match s {
                     Suite::EnCours => {}
                     Suite::Finie(n) => return Ok((true, Some(Ok(n)))),
                     Suite::Echec(m) => return Ok((true, Some(Err(m)))),
@@ -129,18 +76,149 @@ impl Lecteur {
         }
         // Toujours une lecture prête avant d'écrire : la réponse a où arriver.
         if !self.lecture {
-            p.recevoir(cle, entree, PAQUET)?;
+            p.recevoir(cle, self.entree, self.paquet)?;
             self.lecture = true;
         }
-        if self.envoi && let Some(r) = p.recolter(cle, sortie, &mut []) {
+        if self.envoi && let Some(r) = p.recolter(cle, self.sortie, &mut []) {
             self.envoi = false;
             r?;
         }
-        if !self.envoi && let Some(b) = self.echange.a_emettre() {
-            p.emettre(cle, sortie, &b)?;
-            self.envoi = true;
-            bouge = true;
+        if !self.envoi {
+            let mut m = [0; carte::MESSAGE_MAX];
+            let n = x.a_emettre(&mut m);
+            if n != 0 {
+                p.emettre(cle, self.sortie, &m[..n])?;
+                effacer(&mut m[..n]);
+                self.envoi = true;
+                bouge = true;
+            }
         }
         Ok((bouge, None))
+    }
+    /// Endpoints remis au repos. S'ils ne le peuvent pas, la clé est à rebrancher.
+    fn relancer(&mut self, p: &mut Pile<Noyau>, cle: Appareil) -> Result<(), Erreur> {
+        (self.lecture, self.envoi) = (false, false);
+        match p.relancer(cle, self.entree, true).and_then(|()| p.relancer(cle, self.sortie, true)) {
+            Err(e) if e.fatale() => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+fn effacer(b: &mut [u8]) {
+    // Sûreté : chaque référence est exclusive et valide.
+    b.iter_mut().for_each(|o| unsafe { core::ptr::write_volatile(o, 0) });
+}
+
+pub struct Lecteur {
+    /// Clé branchée, son interface FIDO, et sa carte à puce si elle en a une.
+    cle: Option<(Appareil, Voie, Option<Voie>)>,
+    fido: cle::Echange,
+    carte: carte::Echange,
+    debut: u64,
+    entendue: u64,
+}
+
+impl Lecteur {
+    pub const fn neuf() -> Self {
+        Self { cle: None, fido: cle::Echange::neuf(), carte: carte::Echange::neuf(), debut: 0, entendue: 0 }
+    }
+    /// Arrivée et départ de la clé. Un départ termine l'échange en cours.
+    pub fn suivre(&mut self, hw: Noyau, a: &Avis) {
+        match a {
+            Avis::Arrivee(x, d, Fonction::Cle(i)) => {
+                self.cle = Some((*x, Voie::neuve(i.endpoints()), d.interfaces.carte().map(|c| Voie::neuve(&c))));
+                hw.avis(A_CLE, x.slot(), d.port, 0);
+            }
+            Avis::Depart(x) if self.cle.is_some_and(|(c, ..)| c == *x) => {
+                if self.en_cours() {
+                    self.rendre(hw, Err(Motif::Partie));
+                }
+                self.cle = None;
+            }
+            _ => {}
+        }
+    }
+    fn en_cours(&self) -> bool {
+        self.fido.en_cours() || self.carte.en_cours()
+    }
+    pub fn commencer(&mut self, hw: Noyau) {
+        let n = hw.appel(CLE_LIRE, 0, 0) as usize;
+        let alea = hw.appel(HEURE, 0, 0);
+        let remplir = |b: &mut [u8]| {
+            for (rang, mot) in b.chunks_mut(8).enumerate() {
+                mot.copy_from_slice(&hw.appel(CLE_LIRE, rang as u32 + 1, 0).to_le_bytes()[..mot.len()]);
+            }
+            true
+        };
+        // Une commande de carte à puce commence par zéro, qu'aucune commande CTAP2 n'utilise.
+        let a_carte = n != 0 && hw.appel(CLE_LIRE, 1, 0) as u8 == 0;
+        let pose = if a_carte { self.carte.commencer(n, remplir) } else { self.fido.commencer(alea ^ n as u64 ^ 0x4e6f_7661, n, remplir) };
+        (self.debut, self.entendue) = (alea, alea);
+        let r = match self.cle {
+            _ if !pose => Err(Motif::Trame),
+            None => Err(Motif::Partie),
+            Some((_, _, None)) if a_carte => Ok(self.carte.absente()),
+            _ => return,
+        };
+        self.rendre(hw, r);
+    }
+    pub fn annuler(&mut self, hw: Noyau) {
+        self.fido.annuler();
+        // Une carte ne s'interrompt pas : sa réponse sera ignorée.
+        if self.carte.en_cours() {
+            self.rendre(hw, Err(Motif::Delai));
+        }
+    }
+    fn rendre(&mut self, hw: Noyau, r: Result<usize, Motif>) {
+        let valeur = match r {
+            Ok(n) => {
+                let b = if self.carte.reponse().is_empty() { self.fido.reponse() } else { self.carte.reponse() };
+                for (rang, mot) in b.chunks(8).enumerate() {
+                    let mut m = [0; 8];
+                    m[..mot.len()].copy_from_slice(mot);
+                    hw.appel(CLE_POSER, rang as u32, u64::from_le_bytes(m));
+                }
+                n as u64
+            }
+            Err(m) => (m as u64) << 32,
+        };
+        self.fido.oublier();
+        self.carte.oublier();
+        hw.avis(A_CLE_FAITE, self.cle.map_or(0, |(c, ..)| c.slot()), 0, valeur);
+    }
+
+    /// Fait avancer l'échange. Vrai si quelque chose a bougé.
+    pub fn pas(&mut self, p: &mut Pile<Noyau>) -> Result<bool, Erreur> {
+        let hw = p.c.hw;
+        let a_carte = self.carte.en_cours();
+        let Some((cle, fido, carte)) = self.cle.as_mut().filter(|_| a_carte || self.fido.en_cours()) else { return Ok(false) };
+        let cle = *cle;
+        let voie = carte.as_mut().filter(|_| a_carte).unwrap_or(fido);
+        let r = if a_carte { voie.avancer(&mut self.carte, p, cle) } else { voie.avancer(&mut self.fido, p, cle) };
+        let (bouge, issue) = match r {
+            Ok(x) => x,
+            Err(e) if e.fatale() => return Err(e),
+            Err(e) => {
+                hw.avis(A_INCIDENT, cle.slot(), 0, cause(&e));
+                voie.relancer(p, cle)?;
+                (true, Some(Err(Motif::Partie)))
+            }
+        };
+        let maintenant = hw.appel(HEURE, 0, 0);
+        if bouge {
+            self.entendue = maintenant;
+        }
+        let silence = if a_carte { SILENCE_CARTE_MS } else { SILENCE_MS };
+        let tard = maintenant - self.entendue > silence || maintenant - self.debut > DUREE_MS;
+        if let Some(r) = issue.or(tard.then_some(Err(Motif::Delai))) {
+            if a_carte {
+                // Une lecture encore en vol garde le sien, vide.
+                for dci in [voie.entree, voie.sortie] {
+                    let _ = p.oublier(cle, dci);
+                }
+            }
+            self.rendre(hw, r);
+        }
+        Ok(bouge)
     }
 }

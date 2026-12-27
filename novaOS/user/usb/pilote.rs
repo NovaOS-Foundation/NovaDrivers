@@ -161,7 +161,13 @@ struct Boite {
     n: usize,
     perdu: bool,
 }
+/// Hors de la pile, dont elle prendrait le tiers. Prise une seule fois, par `vivre`.
+static mut BOITE: Boite = Boite { v: [None; FILE], n: 0, perdu: false };
 impl Boite {
+    fn vider(&mut self) {
+        self.v[..self.n].fill(None);
+        (self.n, self.perdu) = (0, false);
+    }
     fn poser(&mut self, a: Avis) {
         if self.n < FILE {
             self.v[self.n] = Some(a);
@@ -229,6 +235,7 @@ struct Service {
     garde: Option<support::Garde>,
     ordres: [u64; 3],
     cle: cle::Lecteur,
+    b: &'static mut Boite,
 }
 
 impl Service {
@@ -236,17 +243,17 @@ impl Service {
     /// dépôt en cours l'appelle aussi : les claviers restent servis.
     fn pas(&mut self, repos_ms: u32) -> Result<(), Erreur> {
         let hw = self.p.c.hw;
-        let p = &mut self.p;
-        let mut b = Boite { v: [None; FILE], n: 0, perdu: false };
+        let (p, b) = (&mut self.p, &mut *self.b);
+        b.vider();
         let ordre = hw.appel(ORDRE, 0, 0);
-        let mut actif = obeir(p, ordre, &mut b)?;
+        let mut actif = obeir(p, ordre, b)?;
         // Servi hors de ce pas : un travail en cours sur la clé l'appelle aussi.
         match ordre & 0xff {
             O_JOURNAL => self.ordres[0] = ordre,
             n if n >= O_COMPTES && n < O_COMPTES + 2 => self.ordres[1] = ordre,
             O_FICHIERS => self.ordres[2] = ordre,
             O_CLE => self.cle.commencer(hw),
-            O_CLE_ANNULER => self.cle.annuler(),
+            O_CLE_ANNULER => self.cle.annuler(hw),
             _ => {}
         }
         p.c.acquitter_interruption();
@@ -277,7 +284,9 @@ fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
     let mut c = Controleur::initialiser(hw)?;
     c.interruptions()?;
     c.hw.attendre_us(200_000);
-    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, garde: None, ordres: [0; 3], cle: cle::Lecteur::neuf() };
+    // Sûreté : `run` n'appelle `vivre` qu'une fois, et rien d'autre ne nomme cette file.
+    let b = unsafe { &mut *(&raw mut BOITE) };
+    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, garde: None, ordres: [0; 3], cle: cle::Lecteur::neuf(), b };
     hw.avis(A_PRET, 0, s.p.c.cap.max_ports, s.p.c.cap.version as u64);
     loop {
         s.pas(REPOS_MS)?;

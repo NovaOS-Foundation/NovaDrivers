@@ -13,6 +13,7 @@
 #![no_std]
 
 pub mod anneau;
+pub mod carte;
 pub mod cle;
 pub mod contexte;
 pub mod controleur;

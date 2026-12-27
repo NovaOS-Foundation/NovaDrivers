@@ -651,14 +651,16 @@ fn cle_de_securite_ouverte_sans_son_clavier() {
     let mut p = pile(f, CLES);
     let v = vivre(&mut p);
     let a = arrivees(&v)[0];
-    assert!(v.iter().any(|a| matches!(a, Avis::Arrivee(_, _, Fonction::Cle(i)) if i.numero == 1)));
+    assert!(v.iter().any(|a| matches!(a, Avis::Arrivee(_, d, Fonction::Cle(i)) if i.numero == 1 && d.interfaces.carte().is_some())));
     assert!(demande(&v).is_none() && epreuve(&v).is_none());
     // Une clé piégée tape sur son clavier : personne ne l'écoute.
     assert!(taper(&mut p, 1, 0x04).is_empty());
-    for dci in [3, 4, 5, 7] {
+    for dci in [3, 7] {
         assert!(p.recevoir(a, dci, 8).is_err(), "endpoint {dci}");
     }
     p.recevoir(a, ENTREE, 64).unwrap();
+    // Sa carte à puce, au repos.
+    assert!(p.oublier(a, 4).is_ok() && p.oublier(a, 5).is_ok() && p.oublier(a, ENTREE).is_err());
     p.emettre(a, SORTIE, &[7; 64]).unwrap();
     p.c.hw.donner(1, 0, 0x84, &[9; 64]);
     vivre(&mut p);
