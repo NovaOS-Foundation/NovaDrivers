@@ -271,7 +271,9 @@ fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
     loop {
         s.pas(REPOS_MS)?;
         if let Some((a, i)) = s.ouvert.take() {
-            s.garde = support::ouvrir(&mut s, a, i)?;
+            if let Some(g) = support::ouvrir(&mut s, a, i)? {
+                s.garde = Some(g);
+            }
         }
         for k in 0..s.ordres.len() {
             let ordre = core::mem::take(&mut s.ordres[k]);
