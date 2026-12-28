@@ -306,8 +306,9 @@ Point ouvert : lors du premier essai du MSI, le code recopié sur ce port n’av
 Un seul usage : écrire le journal du démarrage dans la partition NOVALOGS de la clé qui a démarré le PC. Aucun autre fichier n’est lu ni montré, aucun système de fichiers n’est monté.
 
 1. Une clé ou un disque branché reste bloqué. L’écran pose la question avec le port.
-2. `Ctrl+O`, depuis un clavier autorisé, vaut **un** dépôt. Il n’y a pas de code pour une clé : sans clavier autorisé, elle reste fermée.
-3. Le pilote ouvre le support, contrôle son identité, écrit, vide le cache, relit, puis referme. Un nouveau dépôt demande un nouveau branchement et un nouvel accord.
+2. Exception, depuis la 0.26.9 : un support présent au démarrage, et sans aucun autre, est ouvert sans accord une seule fois. Il ne sert que si son identité est celle du disque de démarrage, et ne reçoit pas le journal.
+3. `Ctrl+O`, depuis un clavier autorisé, vaut **un** dépôt. Il n’y a pas de code pour une clé : sans clavier autorisé, elle reste fermée.
+4. Le pilote ouvre le support, contrôle son identité, écrit, vide le cache, relit, puis referme. Un nouveau dépôt demande un nouveau branchement et un nouvel accord.
 
 L’image de la clé vient de `boot/novalogs/cle.py` (NovaOS) : table GPT, partition de démarrage et partition FAT32 NOVALOGS au format 6C, huit emplacements BOOT0001 à BOOT0008 de fichiers préalloués.
 
