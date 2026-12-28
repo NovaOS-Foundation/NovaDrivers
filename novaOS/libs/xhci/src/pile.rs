@@ -204,10 +204,11 @@ impl<H: Materiel> Pile<H> {
         (self.verrouillee, self.cherche_cle) = (false, false);
         self.revoir_ports();
     }
-    /// Session verrouillée : laisse entrer une clé de sécurité, et rien d'autre. Les ports
-    /// que le verrou avait écartés sont revus pour elle.
+    /// Une clé de sécurité est attendue. Les ports écartés sont revus pour elle : le verrou,
+    /// une lecture manquée ou une autre clé avaient pu l'y laisser. Session verrouillée, elle
+    /// entre et rien d'autre.
     pub fn chercher_cle(&mut self, oui: bool) {
-        if self.verrouillee && self.cherche_cle != oui {
+        if self.cherche_cle != oui {
             self.cherche_cle = oui;
             if oui {
                 self.revoir_ports();
@@ -493,8 +494,16 @@ impl<H: Materiel> Pile<H> {
     fn reconnaitre_cle(&mut self, d: &Peripherique) -> Result<Option<Interface>, Erreur> {
         let Some(i) = self.politique.candidate_cle(d).filter(|_| !self.verrouillee || self.cherche_cle) else { return Ok(None) };
         let mut b = [0u8; usb::RAPPORT_MAX];
-        let r = self.c.configurer(d.slot, d.config.valeur)
+        let mut lire = || self.c.configurer(d.slot, d.config.valeur)
             .and_then(|()| self.c.controle(d.slot, usb::get_rapport_hid(i.numero, i.rapport), &mut b));
+        // Une clé à peine branchée peut manquer une réponse.
+        let mut r = lire();
+        for _ in 1..TENTATIVES {
+            if r.as_ref().is_ok_and(|n| *n == i.rapport as usize) || r.as_ref().is_err_and(|e| e.fatale()) {
+                break;
+            }
+            r = lire();
+        }
         match r {
             Ok(n) => Ok((n == i.rapport as usize && usb::rapport_fido(&b[..n])).then_some(i)),
             Err(e) if e.fatale() => Err(e),
@@ -885,6 +894,10 @@ impl<H: Materiel> Pile<H> {
             }
             if let Some(m) = self.membres[s as usize].take() {
                 f(Avis::Depart(m.app));
+                // Une seconde clé, refusée tant que celle-ci servait, peut la remplacer.
+                if matches!(m.etat, Etat::Actif(Fonction::Cle(_))) && (!self.verrouillee || self.cherche_cle) {
+                    self.revoir_ports();
+                }
             }
             if s == slot {
                 break;

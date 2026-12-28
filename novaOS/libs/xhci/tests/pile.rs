@@ -710,10 +710,31 @@ fn une_seule_cle_de_securite_a_la_fois() {
     let mut p = pile(f, CLES);
     let v = vivre(&mut p);
     assert_eq!((arrivees(&v).len(), refus(&v)), (1, vec!["une seule clé de sécurité à la fois"]));
+    // La seconde, restée branchée, remplace la première dès qu'elle part.
     p.c.hw.debrancher(1);
-    p.c.hw.debrancher(2);
+    assert_eq!(arrivees(&vivre(&mut p)).len(), 1);
+    // Sauf session verrouillée : seulement quand une clé est attendue.
+    p.c.hw.brancher(1, yubikey());
     vivre(&mut p);
-    p.c.hw.brancher(2, yubikey());
+    p.verrouiller(&mut |_| ()).unwrap();
+    p.c.hw.debrancher(2);
+    assert!(arrivees(&vivre(&mut p)).is_empty());
+    p.chercher_cle(true);
+    assert_eq!(arrivees(&vivre(&mut p)).len(), 1);
+}
+
+/// Un branchement manqué sur un vrai PC : l'attente d'une clé donne une autre chance.
+#[test]
+fn cle_attendue_revue_sans_la_rebrancher() {
+    let mut f = neuf();
+    let mut y = yubikey();
+    y.stall = Some((6, 2));
+    f.brancher(1, y);
+    let mut p = pile(f, CLES);
+    assert!(arrivees(&vivre(&mut p)).is_empty());
+    p.c.hw.app(1, 0).unwrap().stall = None;
+    assert!(arrivees(&vivre(&mut p)).is_empty(), "le port reste écarté");
+    p.chercher_cle(true);
     assert_eq!(arrivees(&vivre(&mut p)).len(), 1);
 }
 

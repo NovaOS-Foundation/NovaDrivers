@@ -15,6 +15,8 @@ const SILENCE_MS: u64 = 3000;
 const SILENCE_CARTE_MS: u64 = 15_000;
 /// Un toucher attendu compris.
 const DUREE_MS: u64 = 60_000;
+const ABANDON_MS: u64 = 2000;
+const PAUSE_MS: u64 = 500;
 
 /// Ce qu'un protocole met sur ses deux endpoints.
 trait Protocole {
@@ -116,11 +118,14 @@ pub struct Lecteur {
     carte: carte::Echange,
     debut: u64,
     entendue: u64,
+    /// Dernier pas : un silence ne compte que si le pilote écoutait.
+    vue: u64,
+    tard: bool,
 }
 
 impl Lecteur {
     pub const fn neuf() -> Self {
-        Self { cle: None, fido: cle::Echange::neuf(), carte: carte::Echange::neuf(), debut: 0, entendue: 0 }
+        Self { cle: None, fido: cle::Echange::neuf(), carte: carte::Echange::neuf(), debut: 0, entendue: 0, vue: 0, tard: false }
     }
     /// Arrivée et départ de la clé. Un départ termine l'échange en cours.
     pub fn suivre(&mut self, hw: Noyau, a: &Avis) {
@@ -153,7 +158,7 @@ impl Lecteur {
         // Une commande de carte à puce commence par zéro, qu'aucune commande CTAP2 n'utilise.
         let a_carte = n != 0 && hw.appel(CLE_LIRE, 1, 0) as u8 == 0;
         let pose = if a_carte { self.carte.commencer(n, remplir) } else { self.fido.commencer(alea ^ n as u64 ^ 0x4e6f_7661, n, remplir) };
-        (self.debut, self.entendue) = (alea, alea);
+        (self.debut, self.entendue, self.vue, self.tard) = (alea, alea, alea, false);
         let r = match self.cle {
             _ if !pose => Err(Motif::Trame),
             None => Err(Motif::Partie),
@@ -205,11 +210,18 @@ impl Lecteur {
             }
         };
         let maintenant = hw.appel(HEURE, 0, 0);
-        if bouge {
+        // Le pilote a pu être retenu par une écriture, clé de démarrage lente.
+        if bouge || maintenant - self.vue > PAUSE_MS {
             self.entendue = maintenant;
         }
+        self.vue = maintenant;
         let silence = if a_carte { SILENCE_CARTE_MS } else { SILENCE_MS };
-        let tard = maintenant - self.entendue > silence || maintenant - self.debut > DUREE_MS;
+        if maintenant - self.debut > DUREE_MS && !self.tard {
+            // Prévenue, la clé cesse d'attendre un toucher : elle reste prête pour la suite.
+            self.tard = true;
+            self.fido.annuler();
+        }
+        let tard = maintenant - self.entendue > silence || maintenant - self.debut > DUREE_MS + ABANDON_MS;
         if let Some(r) = issue.or(tard.then_some(Err(Motif::Delai))) {
             if a_carte {
                 // Une lecture encore en vol garde le sien, vide.
