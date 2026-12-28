@@ -21,6 +21,8 @@ const TRANSFERT_MS: u64 = 10_000;
 /// Au-delà, le dépôt entier est abandonné : une clé lente à dessein ne garde
 /// pas l'accord.
 const DEPOT_MS: u64 = 180_000;
+/// De même pour reconnaître un support : la clé de démarrage attend peut-être derrière lui.
+const RECONNAITRE_MS: u64 = 20_000;
 /// Relectures du bus avant de rendre le processeur : une clé répond d'ordinaire
 /// bien avant un tic d'ordonnanceur.
 const RELANCES: u32 = 40;
@@ -166,14 +168,18 @@ pub struct Garde {
     voies: usb::Support,
     /// Partition des fichiers, reconnue à l'ouverture.
     zone: Option<Zone>,
+    /// Partition des comptes, de même.
+    comptes: Option<comptes::Zone>,
 }
 
-/// Travail à faire sur un support ouvert. Chacun reconnaît la clé à nouveau, sauf
-/// [`Tache::Fichiers`], trop fréquent, qui garde l'étendue trouvée à l'ouverture.
+/// Travail à faire sur un support ouvert. Les comptes et les fichiers gardent l'étendue
+/// trouvée à l'ouverture ; le journal reconnaît la clé à nouveau.
 #[derive(Clone, Copy)]
 enum Tache {
     /// Remettre les comptes au noyau. Une clé sans comptes reçoit le journal.
     Ouvrir,
+    /// Dire seulement si c'est la clé de démarrage.
+    Reconnaitre,
     Journal,
     Comptes(usize),
     Fichiers,
@@ -212,7 +218,7 @@ fn servir_fichiers(hw: Noyau, zone: Option<Zone>, p: &mut impl Protocole) -> Res
     })
 }
 
-fn accomplir(hw: Noyau, slot: u8, t: Tache, zone: &mut Option<Zone>, p: &mut impl Protocole) -> Fin {
+fn accomplir(hw: Noyau, slot: u8, t: Tache, g: &mut Garde, p: &mut impl Protocole) -> Fin {
     match t {
         Tache::Ouvrir => {
             let r = (|| {
@@ -220,15 +226,18 @@ fn accomplir(hw: Noyau, slot: u8, t: Tache, zone: &mut Option<Zone>, p: &mut imp
                 let mut s = Support::ouvrir(&mut *p)?;
                 hw.avis(A_SUPPORT, slot, 0, s.blocs());
                 // Avant les comptes : leur remise fige ce que cette clé offre.
-                *zone = fichiers::localiser(&mut s, &disque)?;
-                hw.avis(A_FICHIERS, slot, 0, zone.map_or(0, |z| z.pages()));
-                comptes::lire(&mut s, &disque, &mut |position, b| {
+                g.zone = fichiers::localiser(&mut s, &disque)?;
+                hw.avis(A_FICHIERS, slot, 0, g.zone.map_or(0, |z| z.pages()));
+                g.comptes = comptes::localiser(&mut s, &disque)?;
+                let Some(z) = &g.comptes else { return Ok(false) };
+                comptes::lire(&mut s, z, &mut |position, b| {
                     for (k, m) in b.chunks_exact(8).enumerate() {
                         let v = u64::from_le_bytes(m.try_into().unwrap());
                         hw.essayer(COMPTES_POSER, (position / 8 + k) as u32, v).map_err(|_| Motif::Bornes)?;
                     }
                     Ok(())
-                })
+                })?;
+                Ok(true)
             })();
             match r {
                 Ok(true) => {
@@ -240,14 +249,30 @@ fn accomplir(hw: Noyau, slot: u8, t: Tache, zone: &mut Option<Zone>, p: &mut imp
             }
             Fin::Retirer
         }
+        Tache::Reconnaitre => {
+            let r = (|| {
+                let disque = deux(hw, J_DISQUE)?;
+                let mut s = Support::ouvrir(p)?;
+                hw.avis(A_SUPPORT, slot, 0, s.blocs());
+                comptes::localiser(&mut s, &disque)?.map(|_| ()).ok_or(Motif::Partitions)
+            })();
+            // Reconnu : annoncé par l'appelant, une fois la garde prise.
+            match r {
+                Ok(()) => return Fin::Garder,
+                Err(m) => conclure(hw, slot, Err(m)),
+            }
+            Fin::Retirer
+        }
         Tache::Journal => {
             conclure(hw, slot, deposer(hw, slot, p));
             Fin::Garder
         }
         Tache::Comptes(n) => {
             let r = (|| {
-                let disque = deux(hw, J_DISQUE)?;
-                comptes::ecrire(&mut Support::ouvrir(p)?, &disque, n, &mut Emplacement(hw))
+                let z = g.comptes.ok_or(Motif::Partitions)?;
+                let mut s = comptes::reprendre(p, &z, &deux(hw, J_DISQUE)?)?;
+                let pages = hw.essayer(COMPTES_LIRE, COMPTES_PAGES, 0).map_err(|_| Motif::Bornes)?;
+                comptes::ecrire(&mut s, &z, n, pages, &mut Emplacement(hw))
             })();
             // Sans confirmation, seule une nouvelle ouverture dira ce que la clé contient.
             let (v, fin) = match r {
@@ -258,7 +283,7 @@ fn accomplir(hw: Noyau, slot: u8, t: Tache, zone: &mut Option<Zone>, p: &mut imp
             fin
         }
         Tache::Fichiers => {
-            let (v, fin) = match servir_fichiers(hw, *zone, p) {
+            let (v, fin) = match servir_fichiers(hw, g.zone, p) {
                 Ok(durable) => (1 | (durable as u64) << 8, Fin::Garder),
                 Err(m) => ((m as u64) << 16, Fin::Retirer),
             };
@@ -269,18 +294,18 @@ fn accomplir(hw: Noyau, slot: u8, t: Tache, zone: &mut Option<Zone>, p: &mut imp
 }
 
 /// Rend la garde si le support reste ouvert.
-fn mener(s: &mut Service, g: Garde, t: Tache) -> Result<Option<Garde>, Erreur> {
+fn mener(s: &mut Service, mut g: Garde, t: Tache) -> Result<Option<Garde>, Erreur> {
     let hw = s.p.c.hw;
-    let Garde { a, voies, mut zone } = g;
-    let fin = hw.appel(HEURE, 0, 0) + DEPOT_MS;
+    let Garde { a, voies, .. } = g;
+    let fin = hw.appel(HEURE, 0, 0) + if matches!(t, Tache::Reconnaitre) { RECONNAITRE_MS } else { DEPOT_MS };
     let flux = voies.voies[Voie::Etats as usize].flux != 0;
     let l = Lien { s, a, voies, fin, panne: None };
     let (r, panne) = if voies.uas {
         let mut p = Uas::neuf(l, flux);
-        (accomplir(hw, a.slot(), t, &mut zone, &mut p), p.tuyaux.panne)
+        (accomplir(hw, a.slot(), t, &mut g, &mut p), p.tuyaux.panne)
     } else {
         let mut p = Bot::neuf(l);
-        (accomplir(hw, a.slot(), t, &mut zone, &mut p), p.tuyaux.panne)
+        (accomplir(hw, a.slot(), t, &mut g, &mut p), p.tuyaux.panne)
     };
     if let Some(e) = panne {
         return Err(e);
@@ -291,12 +316,29 @@ fn mener(s: &mut Service, g: Garde, t: Tache) -> Result<Option<Garde>, Erreur> {
         s.p.refuser(a, &mut |x| if parti.is_ok() { parti = super::traiter(hw, x) })?;
         parti?;
     }
-    Ok((present && matches!(r, Fin::Garder)).then_some(Garde { a, voies, zone }))
+    Ok((present && matches!(r, Fin::Garder)).then_some(g))
 }
 
 /// Support que l'utilisateur vient d'ouvrir : gardé s'il porte les comptes.
 pub fn ouvrir(s: &mut Service, a: Appareil, voies: usb::Support) -> Result<Option<Garde>, Erreur> {
-    mener(s, Garde { a, voies, zone: None }, Tache::Ouvrir)
+    mener(s, Garde { a, voies, zone: None, comptes: None }, Tache::Ouvrir)
+}
+
+/// Clé ou disque branché dès le démarrage avec d'autres : annoncé s'il est la clé de
+/// démarrage, et gardé fermé jusqu'à l'ordre du noyau.
+pub fn reconnaitre(s: &mut Service, a: Appareil, voies: usb::Support) -> Result<(), Erreur> {
+    if mener(s, Garde { a, voies, zone: None, comptes: None }, Tache::Reconnaitre)?.is_none() {
+        return Ok(());
+    }
+    s.connus.iter_mut().filter(|c| c.is_some_and(|(x, _)| !s.p.present(x))).for_each(|c| *c = None);
+    match s.connus.iter_mut().find(|c| c.is_none()) {
+        Some(c) => {
+            *c = Some((a, voies));
+            s.p.c.hw.avis(A_RECONNU, a.slot(), 0, 0);
+        }
+        None => conclure(s.p.c.hw, a.slot(), Err(Motif::Interface)),
+    }
+    Ok(())
 }
 
 /// Ordre du noyau pour la clé gardée. Un ordre pour un autre support ne fait rien.

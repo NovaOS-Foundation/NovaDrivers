@@ -770,16 +770,23 @@ fn avec_comptes(blocs: usize) -> Vec<u8> {
 }
 fn lire_comptes(f: &Fil) -> Result<Option<Vec<u8>>, Motif> {
     let mut v = vec![];
-    let r = comptes::lire(&mut Support::ouvrir(Bot::neuf(f.clone()))?, &GUID, &mut |p, b| {
+    let mut s = Support::ouvrir(Bot::neuf(f.clone()))?;
+    let Some(z) = comptes::localiser(&mut s, &GUID)? else { return Ok(None) };
+    comptes::lire(&mut s, &z, &mut |p, b| {
         assert_eq!(p, v.len());
         v.extend(b);
         Ok(())
     })?;
-    Ok(r.then_some(v))
+    Ok(Some(v))
+}
+fn zone_comptes(f: &Fil) -> Result<comptes::Zone, Motif> {
+    comptes::localiser(&mut Support::ouvrir(Bot::neuf(f.clone()))?, &GUID)?.ok_or(Motif::Partitions)
+}
+fn poser_comptes(f: &Fil, z: &comptes::Zone, n: usize, pages: u64, v: Vec<u8>) -> Result<bool, Motif> {
+    comptes::ecrire(&mut comptes::reprendre(Bot::neuf(f.clone()), z, &GUID)?, z, n, pages, &mut Journal(v))
 }
 fn ecrire_comptes(f: &Fil, n: usize) -> Result<bool, Motif> {
-    let mut s = Support::ouvrir(Bot::neuf(f.clone()))?;
-    comptes::ecrire(&mut s, &GUID, n, &mut Journal(vec![0xa5; comptes::EMPLACEMENT]))
+    poser_comptes(f, &zone_comptes(f)?, n, u64::MAX, vec![0xa5; comptes::EMPLACEMENT])
 }
 #[test]
 fn comptes_seuls_les_blocs_changes() {
@@ -788,8 +795,12 @@ fn comptes_seuls_les_blocs_changes() {
     f.0.borrow_mut().ecritures.clear();
     let mut v = vec![0xa5; comptes::EMPLACEMENT];
     (v[3], v[9 * 4096]) = (1, 2);
-    let mut s = Support::ouvrir(Bot::neuf(f.clone())).unwrap();
-    assert_eq!(comptes::ecrire(&mut s, &GUID, 1, &mut Journal(v.clone())), Ok(true));
+    let ou = zone_comptes(&f).unwrap();
+    let avant = f.0.borrow().transferts;
+    assert_eq!(poser_comptes(&f, &ou, 1, 1 | 1 << 8 | 1 << 9, v.clone()), Ok(true));
+    // Quinze commandes de trois transferts au plus, au lieu de deux cents.
+    assert!(f.0.borrow().transferts - avant <= 45, "{}", f.0.borrow().transferts - avant);
+    assert_eq!(poser_comptes(&f, &ou, 1, 0, v.clone()), Err(Motif::Bornes));
     let z = CPT + BLOCS;
     let attendus: Vec<_> = (z..z + 8).chain(z + 72..z + 80).collect();
     assert_eq!(f.0.borrow().ecritures, attendus);

@@ -738,6 +738,43 @@ fn cle_attendue_revue_sans_la_rebrancher() {
     assert_eq!(arrivees(&vivre(&mut p)).len(), 1);
 }
 
+/// Interface illisible au démarrage : prise pour un clavier, la clé occupe son port.
+#[test]
+fn cle_prise_pour_un_clavier_relue_quand_elle_est_attendue() {
+    let mut f = neuf();
+    let mut y = yubikey();
+    y.stall = Some((6, 0x22));
+    f.brancher(1, y);
+    f.brancher(2, clavier());
+    let mut p = pile(f, CLES);
+    let v = vivre(&mut p);
+    assert!(arrivees(&v).is_empty() && v.iter().filter(|a| matches!(a, Avis::Demande(..))).count() == 2);
+    p.c.hw.app(1, 0).unwrap().stall = None;
+    assert!(vivre(&mut p).is_empty());
+    p.chercher_cle(true);
+    let v = vivre(&mut p);
+    assert_eq!((arrivees(&v).len(), departs(&v).len()), (1, 1), "le vrai clavier attend toujours");
+    assert!(demande(&v).is_none());
+}
+
+#[test]
+fn cle_reprise_sans_la_rebrancher() {
+    let mut f = neuf();
+    f.brancher(1, yubikey());
+    let mut p = pile(f, CLES);
+    let a = arrivees(&vivre(&mut p))[0];
+    p.recevoir(a, ENTREE, 64).unwrap();
+    assert!(p.recevoir(a, ENTREE, 64).is_err(), "endpoint occupé");
+    p.reprendre_cle(a);
+    let v = vivre(&mut p);
+    assert_eq!(departs(&v), [a]);
+    let b = arrivees(&v)[0];
+    p.recevoir(b, ENTREE, 64).unwrap();
+    // Une reprise périmée ne touche pas la clé présente.
+    p.reprendre_cle(a);
+    assert!(vivre(&mut p).is_empty() && p.present(b));
+}
+
 #[test]
 fn session_verrouillee_n_accepte_qu_une_cle_attendue() {
     let mut p = pile(neuf(), CLES);

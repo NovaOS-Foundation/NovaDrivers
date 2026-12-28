@@ -34,6 +34,9 @@ pub const HEURE: u32 = 12;
 pub const COMPTES_POSER: u32 = 13;
 /// Mot de rang `detail` de l'emplacement que l'ordre `O_COMPTES` demande d'écrire.
 pub const COMPTES_LIRE: u32 = 14;
+/// Rang qui suit le dernier mot : pages à écrire et à relire, un bit par page de 4 Kio. Le
+/// noyau y met toutes celles qui changent et toutes celles qui ne sont pas vides.
+pub const COMPTES_PAGES: u32 = 256 * 1024 / 8;
 /// Mot de rang `detail` de la demande que porte l'ordre `O_FICHIERS` : sens (1 lit,
 /// 2 écrit) | nombre de pages << 32, puis leurs numéros, puis, pour écrire, leur contenu.
 pub const FICHIERS_LIRE: u32 = 15;
@@ -87,6 +90,10 @@ pub const O_CLE_ANNULER: u64 = 14;
 /// Session verrouillée : examine les appareils nouveaux pour y trouver une clé de sécurité,
 /// et rien d'autre (`slot` = 1), ou cesse (0).
 pub const O_CLE_CHERCHER: u64 = 15;
+/// Vérifie qu'un support est la clé de démarrage, sans en remettre le contenu. Il reste
+/// ensuite fermé jusqu'à `O_OUVRIR`, ou est retiré s'il ne l'est pas.
+pub const O_RECONNAITRE: u64 = 16;
+pub const O_OUVRIR: u64 = 17;
 
 pub const A_PRET: u8 = 1;
 /// `valeur` = fonction << 24 | classe, sous-classe, protocole.
@@ -127,6 +134,8 @@ pub const A_FICHIERS_FAITS: u8 = 21;
 pub const A_CLE: u8 = 22;
 /// Fin d'un échange avec elle : longueur de la réponse, ou motif << 32.
 pub const A_CLE_FAITE: u8 = 23;
+/// Ce support porte l'identité du disque de démarrage et des comptes. Une copie aussi.
+pub const A_RECONNU: u8 = 24;
 
 /// Configuration remise au lancement.
 pub const MAGIE: u64 = u64::from_le_bytes(*b"NVUSB260");

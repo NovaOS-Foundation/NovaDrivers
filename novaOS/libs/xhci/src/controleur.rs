@@ -670,7 +670,7 @@ impl<H: Materiel> Controleur<H> {
         // Rien d'un transfert précédent ne doit passer pour une réponse.
         tampon.effacer();
         let trt = if longueur == 0 { 0 } else { 3 };
-        sl.ep0.pousser(&mut self.hw, Trb::setup(paquet, trt));
+        let demande = sl.ep0.pousser(&mut self.hw, Trb::setup(paquet, trt));
         let donnees = if longueur > 0 {
             Some(sl.ep0.pousser(&mut self.hw, Trb::data(tampon.iova, longueur as u32, true)))
         } else {
@@ -682,7 +682,8 @@ impl<H: Materiel> Controleur<H> {
         let mut residu = 0u32;
         loop {
             let r = self.attendre_evenement(D_CONTROLE, "transfert de contrôle", |e| {
-                e.type_() == trb::EV_TRANSFERT && e.slot() == slot && (e.ptr() == statut || Some(e.ptr()) == donnees)
+                // Une erreur peut désigner la première étape : l'ignorer ferait attendre tout le délai.
+                e.type_() == trb::EV_TRANSFERT && e.slot() == slot && (e.ptr() == statut || Some(e.ptr()) == donnees || e.ptr() == demande)
             });
             let e = match r {
                 Ok(e) => e,

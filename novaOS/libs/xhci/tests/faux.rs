@@ -128,6 +128,8 @@ pub struct Fautes {
     pub bios: Option<u32>,
     /// Publie un événement de commande hors anneau avant chaque complétion.
     pub evenement_parasite: bool,
+    /// Un Stall désigne la première étape du contrôle, comme sous QEMU.
+    pub stall_sur_demande: bool,
     /// Ignore les doorbells de commande.
     pub commandes_muettes: bool,
     /// Slot ID rendu par Enable Slot.
@@ -629,7 +631,7 @@ impl Faux {
         let haut = p[3];
         let ev = |cc: u8, ptr: u64, res: u32| Trb::neuf(ptr, (cc as u32) << 24 | res, trb::EV_TRANSFERT, (s as u32) << 24 | 1 << 16);
         if per.stall == Some((req, haut)) {
-            let ptr = d.map_or(statut, |x| x.0);
+            let ptr = d.map_or(statut, |x| x.0) - if self.fautes.stall_sur_demande { 16 } else { 0 };
             self.slots[s as usize].halte = true;
             let out = self.slots[s as usize].sortie;
             let c = self.ctx();

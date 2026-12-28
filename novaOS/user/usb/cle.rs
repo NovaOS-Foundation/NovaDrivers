@@ -97,13 +97,21 @@ impl Voie {
         }
         Ok((bouge, None))
     }
-    /// Endpoints remis au repos. S'ils ne le peuvent pas, la clé est à rebrancher.
+    /// Endpoints remis au repos, chacun de son côté. Si l'un ne le peut pas, il resterait occupé
+    /// et toute la suite échouerait : la clé est reprise comme si elle venait d'être branchée.
     fn relancer(&mut self, p: &mut Pile<Noyau>, cle: Appareil) -> Result<(), Erreur> {
         (self.lecture, self.envoi) = (false, false);
-        match p.relancer(cle, self.entree, true).and_then(|()| p.relancer(cle, self.sortie, true)) {
-            Err(e) if e.fatale() => Err(e),
-            _ => Ok(()),
+        for dci in [self.entree, self.sortie] {
+            match p.relancer(cle, dci, true) {
+                Err(e) if e.fatale() => return Err(e),
+                Err(e) => {
+                    p.c.hw.avis(A_INCIDENT, cle.slot(), 0, cause(&e));
+                    p.reprendre_cle(cle);
+                }
+                Ok(()) => {}
+            }
         }
+        Ok(())
     }
 }
 fn effacer(b: &mut [u8]) {

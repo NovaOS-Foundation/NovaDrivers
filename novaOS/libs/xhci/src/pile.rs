@@ -20,6 +20,8 @@ const STABILITE_US: u32 = 100_000;
 const D_RESET_HUB_MS: u32 = 500;
 /// Erreurs de suite tolérées sur l'endpoint d'un hub ou d'un clavier.
 const MAX_ERREURS: u8 = 3;
+/// Repos laissé à une clé avant de relire son interface.
+const RELECTURE_US: u32 = 50_000;
 /// Tentatives sur une erreur de transaction pendant l'énumération.
 const TENTATIVES: u8 = 3;
 
@@ -122,6 +124,10 @@ pub struct Pile<H: Materiel> {
     verrouillee: bool,
     /// Session verrouillée, mais une clé de sécurité est attendue : elle seule peut entrer.
     cherche_cle: bool,
+    /// Des claviers en attente sont peut-être des clés mal lues : à relire.
+    a_relire: bool,
+    /// Clé dont un endpoint ne se remet pas au repos : à reprendre depuis le début.
+    a_reprendre: Option<Appareil>,
 }
 
 type Sortie<'a> = &'a mut dyn FnMut(Avis);
@@ -149,6 +155,8 @@ impl<H: Materiel> Pile<H> {
             a_voir,
             verrouillee: false,
             cherche_cle: false,
+            a_relire: false,
+            a_reprendre: None,
         }
     }
 
@@ -210,10 +218,34 @@ impl<H: Materiel> Pile<H> {
     pub fn chercher_cle(&mut self, oui: bool) {
         if self.cherche_cle != oui {
             self.cherche_cle = oui;
+            self.a_relire = oui;
             if oui {
                 self.revoir_ports();
             }
         }
+    }
+    /// Reprend une clé de sécurité comme si elle venait d'être rebranchée, au prochain pas.
+    pub fn reprendre_cle(&mut self, a: Appareil) {
+        self.a_reprendre = Some(a);
+    }
+    /// Une clé dont l'interface n'a pas pu être lue passe pour un clavier, qui attend un accord
+    /// et occupe son port. Elle est relue depuis le début ; un clavier admis n'est pas touché.
+    fn relire_cles(&mut self, f: Sortie) -> Result<(), Erreur> {
+        if let Some(a) = self.a_reprendre.take().filter(|a| self.present(*a)) {
+            self.refuser_slot(a.slot, f)?;
+            self.revoir_ports();
+        }
+        if !core::mem::take(&mut self.a_relire) {
+            return Ok(());
+        }
+        for s in 1..=MAX_SLOTS as u8 {
+            let attend = |m: &Membre| matches!(m.etat, Etat::Attente(_) | Etat::AttenteEpreuve(_) | Etat::Juge(_));
+            if self.membres[s as usize].is_some_and(|m| attend(&m) && self.politique.candidate_cle(&m.desc).is_some()) {
+                self.refuser_slot(s, f)?;
+                self.revoir_ports();
+            }
+        }
+        Ok(())
     }
     fn revoir_ports(&mut self) {
         self.a_voir |= core::mem::take(&mut self.bloques);
@@ -353,6 +385,7 @@ impl<H: Materiel> Pile<H> {
     /// l'accès mémoire du contrôleur.
     pub fn avancer(&mut self, f: Sortie) -> Result<(), Erreur> {
         self.c.pomper()?;
+        self.relire_cles(f)?;
         self.a_voir |= self.c.prendre_changements();
         for p in 1..=self.c.cap.max_ports {
             if self.a_voir & 1 << p != 0 {
@@ -494,15 +527,16 @@ impl<H: Materiel> Pile<H> {
     fn reconnaitre_cle(&mut self, d: &Peripherique) -> Result<Option<Interface>, Erreur> {
         let Some(i) = self.politique.candidate_cle(d).filter(|_| !self.verrouillee || self.cherche_cle) else { return Ok(None) };
         let mut b = [0u8; usb::RAPPORT_MAX];
-        let mut lire = || self.c.configurer(d.slot, d.config.valeur)
-            .and_then(|()| self.c.controle(d.slot, usb::get_rapport_hid(i.numero, i.rapport), &mut b));
+        let mut lire = |c: &mut Controleur<H>| c.configurer(d.slot, d.config.valeur)
+            .and_then(|()| c.controle(d.slot, usb::get_rapport_hid(i.numero, i.rapport), &mut b));
         // Une clé à peine branchée peut manquer une réponse.
-        let mut r = lire();
+        let mut r = lire(&mut self.c);
         for _ in 1..TENTATIVES {
             if r.as_ref().is_ok_and(|n| *n == i.rapport as usize) || r.as_ref().is_err_and(|e| e.fatale()) {
                 break;
             }
-            r = lire();
+            self.c.hw.attendre_us(RELECTURE_US);
+            r = lire(&mut self.c);
         }
         match r {
             Ok(n) => Ok((n == i.rapport as usize && usb::rapport_fido(&b[..n])).then_some(i)),

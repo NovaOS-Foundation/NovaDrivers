@@ -141,7 +141,12 @@ fn deux_peripheriques_deux_slots() {
 
 #[test]
 fn stall_reprise_puis_endpoint_reutilisable() {
-    let mut f = Faux::neuf(Fautes::default());
+    for stall_sur_demande in [true, false] {
+        stall_repris(stall_sur_demande);
+    }
+}
+fn stall_repris(stall_sur_demande: bool) {
+    let mut f = Faux::neuf(Fautes { stall_sur_demande, ..Default::default() });
     let mut k = clavier();
     k.stall = Some((6, 2)); // GET_DESCRIPTOR(Configuration) → Stall
     f.brancher(2, k);

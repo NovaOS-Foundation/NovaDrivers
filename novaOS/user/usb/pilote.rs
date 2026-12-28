@@ -191,11 +191,11 @@ fn obeir(p: &mut Pile<Noyau>, ordre: u64, b: &mut Boite) -> Result<bool, Erreur>
             p.deverrouiller();
             hw.avis(A_VERROU, 0, 0, 0);
         }
-        O_ACCEPTER | O_REFUSER | O_EPROUVER => {
+        O_ACCEPTER | O_RECONNAITRE | O_REFUSER | O_EPROUVER => {
             // Parti ou remplacé depuis la question : rien à faire.
             let r = match p.appareil((ordre >> 8) as u8, ordre >> 16) {
                 None => Err(Erreur::Deconnecte),
-                Some(a) if ordre & 0xff == O_ACCEPTER => p.admettre(a, &mut f),
+                Some(a) if matches!(ordre & 0xff, O_ACCEPTER | O_RECONNAITRE) => p.admettre(a, &mut f),
                 Some(a) if ordre & 0xff == O_REFUSER => p.refuser(a, &mut f),
                 Some(a) => p.faire_juger(a, &mut f),
             };
@@ -225,11 +225,18 @@ fn obeir(p: &mut Pile<Noyau>, ordre: u64, b: &mut Boite) -> Result<bool, Erreur>
     Ok(true)
 }
 
+/// La clé de démarrage et ses copies branchées en même temps, au plus.
+const CONNUS: usize = 4;
+
 /// Pile en marche et support que l'utilisateur vient d'ouvrir.
 struct Service {
     p: Pile<Noyau>,
     vues: u64,
     ouvert: Option<(Appareil, xhci::usb::Support)>,
+    /// Le support que le noyau fait ouvrir est seulement à reconnaître.
+    reconnaitre: bool,
+    /// Supports reconnus comme clé de démarrage, qui attendent d'être ouverts.
+    connus: [Option<(Appareil, xhci::usb::Support)>; CONNUS],
     /// Clé des comptes et des fichiers, gardée ouverte, et les ordres qui la visent. Le
     /// noyau attend la fin de chacun avant d'en donner un autre de même nature.
     garde: Option<support::Garde>,
@@ -252,6 +259,16 @@ impl Service {
             O_JOURNAL => self.ordres[0] = ordre,
             n if n >= O_COMPTES && n < O_COMPTES + 2 => self.ordres[1] = ordre,
             O_FICHIERS => self.ordres[2] = ordre,
+            O_ACCEPTER => self.reconnaitre = false,
+            O_RECONNAITRE => self.reconnaitre = true,
+            O_OUVRIR => {
+                self.reconnaitre = false;
+                let vise = |c: &&mut Option<(Appareil, _)>| c.is_some_and(|(a, _)| a.slot() == (ordre >> 8) as u8 && a.date() == ordre >> 16);
+                self.ouvert = self.connus.iter_mut().find(vise).and_then(|c| c.take()).filter(|(a, _)| p.present(*a));
+                if self.ouvert.is_none() {
+                    support::conclure(hw, (ordre >> 8) as u8, Err(Motif::Interface));
+                }
+            }
             O_CLE => self.cle.commencer(hw),
             O_CLE_ANNULER => self.cle.annuler(hw),
             _ => {}
@@ -286,12 +303,14 @@ fn vivre(mut hw: Noyau) -> Result<(), Erreur> {
     c.hw.attendre_us(200_000);
     // Sûreté : `run` n'appelle `vivre` qu'une fois, et rien d'autre ne nomme cette file.
     let b = unsafe { &mut *(&raw mut BOITE) };
-    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, garde: None, ordres: [0; 3], cle: cle::Lecteur::neuf(), b };
+    let mut s = Service { p: Pile::neuve(c, politique), vues: 0, ouvert: None, reconnaitre: false, connus: [None; CONNUS], garde: None, ordres: [0; 3], cle: cle::Lecteur::neuf(), b };
     hw.avis(A_PRET, 0, s.p.c.cap.max_ports, s.p.c.cap.version as u64);
     loop {
         s.pas(REPOS_MS)?;
         if let Some((a, i)) = s.ouvert.take() {
-            if let Some(g) = support::ouvrir(&mut s, a, i)? {
+            if s.reconnaitre {
+                support::reconnaitre(&mut s, a, i)?;
+            } else if let Some(g) = support::ouvrir(&mut s, a, i)? {
                 s.garde = Some(g);
             }
         }
