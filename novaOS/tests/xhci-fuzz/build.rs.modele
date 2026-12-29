@@ -1,0 +1,10 @@
+// SPDX-License-Identifier: MIT
+use std::{env, fs, path::PathBuf};
+fn main() {
+    let ici = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("arbre");
+    let sortie = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let module = |nom: &str, f: &str| format!("#[path = {:?}]\npub mod {nom};\n", ici.join(f));
+    fs::write(sortie.join("usb.rs"), module("usb", "kernel/src/hardware/usb/mod.rs")).unwrap();
+    fs::write(sortie.join("pilote.rs"), module("pilote", "user/usb/pilote.rs")).unwrap();
+    println!("cargo:rerun-if-changed=arbre");
+}

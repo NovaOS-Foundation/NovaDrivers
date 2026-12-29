@@ -1,0 +1,50 @@
+[package]
+name = "xhci-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+xhci = { package = "xhci-noyau", path = "arbre/libs/xhci" }
+libfuzzer-sys = { version = "=0.4.13", optional = true }
+
+[features]
+fuzz = ["dep:libfuzzer-sys"]
+
+[profile.release]
+opt-level = 2
+debug = 1
+debug-assertions = true
+overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = "allow"
+dead_code = "allow"
+
+[[bin]]
+name = "pilote"
+path = "src/cibles/pilote.rs"
+required-features = ["fuzz"]
+
+[[bin]]
+name = "controleur"
+path = "src/cibles/controleur.rs"
+required-features = ["fuzz"]
+
+[[bin]]
+name = "noyau"
+path = "src/cibles/noyau.rs"
+required-features = ["fuzz"]
+
+[[bin]]
+name = "descripteurs"
+path = "src/cibles/descripteurs.rs"
+required-features = ["fuzz"]
+
+[[bin]]
+name = "stockage"
+path = "src/cibles/stockage.rs"
+required-features = ["fuzz"]
