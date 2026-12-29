@@ -126,6 +126,26 @@ def p4_hubs(m):
         raise Echec(f"départs {vus}")
 
 
+def p9_hub_plein(m):
+    """Vingt-deux claviers derrière trois hubs, trois codes faux : le pilote reste en marche."""
+    for id_, port in (("h1", "3"), ("h2", "3.1"), ("h3", "3.2")):
+        m.brancher("usb-hub", id_, port)
+        m.attendre(r"arrivee slot=(\d+) .*fonction=hub")
+    ports = [f"3.{n}" for n in range(3, 9)] + [f"3.{h}.{n}" for h in (1, 2) for n in range(1, 9)]
+    m.brancher("usb-kbd", "k0", ports[0])
+    code, _ = m.code()
+    for n, port in enumerate(ports[1:], 1):
+        m.brancher("usb-kbd", f"k{n}", port)
+        m.attendre(r"USB accord slot=(\d+) suivi=1", 30)
+    faux = "1" if code != "111111" else "2"
+    m.touche(*faux * 6)
+    m.attendre(r"message=Code\(.*, true, 0")
+    m.touche(*faux * 12)
+    # Le code repart de zéro : chaque clavier est éprouvé de nouveau, tous d'un coup.
+    m.code()
+    m.absent("sourd|Refus|USB pret", 5)
+
+
 def p5_vagues(m):
     """Trente branchements et retraits : aucun slot ni page perdus."""
     m.premier_clavier()
@@ -245,7 +265,7 @@ def h10_abandon(m):
 
 
 SCENARIOS = {f.__name__.replace("_", "-"): f for f in (
-    p1_claviers, p2_code_faux, p3_inconnus, p4_hubs, p5_vagues, p6_verrou, p7_interruption, p8_deux_claviers,
+    p1_claviers, p2_code_faux, p3_inconnus, p4_hubs, p9_hub_plein, p5_vagues, p6_verrou, p7_interruption, p8_deux_claviers,
     h1_adresse, h2_lecture, h3_ecriture, h4_dma, h5_muet, h6_plantage, h7_memoire, h8_tampon, h9_frappes, h10_abandon)}
 
 
