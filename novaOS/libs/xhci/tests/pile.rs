@@ -74,6 +74,27 @@ fn hub_puis_appareil_derriere() {
 }
 
 #[test]
+fn hub_d_appareils_muets_ne_fige_pas_l_usb() {
+    let mut f = neuf();
+    f.brancher(1, hub(15, HIGH));
+    f.brancher(2, clavier());
+    let mut p = pile(f, STOCKAGE);
+    assert_eq!(arrivees(&vivre(&mut p)).len(), 1);
+    let debut = p.c.hw.temps_us;
+    let mut v = vec![];
+    for i in 1..=15 {
+        p.c.hw.sur_hub(1, 0, i, Some(FauxPeripherique { muet: true, ..clavier() }));
+        v.extend(vivre(&mut p));
+    }
+    assert_eq!(echecs(&v), [Erreur::Delai("transfert de contrôle"); 15]);
+    // Un seul a droit au délai entier : cinq secondes, et non soixante-quinze.
+    assert!(p.c.hw.temps_us - debut < 16_000_000, "{} us", p.c.hw.temps_us - debut);
+    // Le délai court vaut pour cette branche ; un appareil honnête y répond bien avant.
+    p.c.hw.sur_hub(1, 0, 3, Some(stockage()));
+    assert_eq!(arrivees(&vivre(&mut p)).len(), 1);
+}
+
+#[test]
 fn appareils_deja_derriere_un_hub_au_demarrage() {
     let mut f = neuf();
     let mut h = hub(2, HIGH);

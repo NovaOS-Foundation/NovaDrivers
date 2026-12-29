@@ -85,7 +85,11 @@ impl Tuyaux for Lien<'_> {
             self.pas(1)?;
             let t = self.heure();
             if t - debut > TRANSFERT_MS || t > self.fin {
-                return Err(Erreur::Delai("support muet"));
+                // Un autre appareil, muet, a pu retenir ce pas : la réponse est peut-être là.
+                let r = self.s.p.c.pomper();
+                self.voir(r)?;
+                let r = self.s.p.recolter(a, dci, lecture).unwrap_or(Err(Erreur::Delai("support muet")));
+                return self.voir(r);
             }
         }
     }
@@ -297,6 +301,11 @@ fn accomplir(hw: Noyau, slot: u8, t: Tache, g: &mut Garde, p: &mut impl Protocol
 fn mener(s: &mut Service, mut g: Garde, t: Tache) -> Result<Option<Garde>, Erreur> {
     let hw = s.p.c.hw;
     let Garde { a, voies, .. } = g;
+    // Retiré dans le pas même qui l'ouvrait : le noyau ne lui doit plus rien, et toute demande
+    // pour lui serait un accès interdit.
+    if !s.p.present(a) {
+        return Ok(None);
+    }
     let fin = hw.appel(HEURE, 0, 0) + if matches!(t, Tache::Reconnaitre) { RECONNAITRE_MS } else { DEPOT_MS };
     let flux = voies.voies[Voie::Etats as usize].flux != 0;
     let l = Lien { s, a, voies, fin, panne: None };

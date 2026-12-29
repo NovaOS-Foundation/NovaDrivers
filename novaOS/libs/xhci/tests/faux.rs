@@ -21,6 +21,8 @@ pub struct FauxPeripherique {
     pub config: Vec<u8>,
     /// Requête (bRequest, wValue>>8) qui répond Stall.
     pub stall: Option<(u8, u8)>,
+    /// Prend chaque demande et n'y répond jamais.
+    pub muet: bool,
     /// Présent si l'appareil est un hub.
     pub hub: Option<FauxHub>,
     /// Rapports ou blocs à rendre, par adresse d'endpoint IN.
@@ -68,7 +70,7 @@ pub fn clavier() -> FauxPeripherique {
     config.extend_from_slice(&[9, 4, 0, 0, 1, 3, 1, 1, 0]);
     config.extend_from_slice(&[9, 0x21, 0x11, 1, 0, 1, 0x22, 63, 0]);
     config.extend_from_slice(&[7, 5, 0x81, 3, 8, 0, 10]);
-    FauxPeripherique { vitesse: 1, device, config, stall: None, hub: None, entrees: vec![], recus: vec![], residu_faux: 0, config_seconde: None, rapport: vec![] }
+    FauxPeripherique { vitesse: 1, device, config, stall: None, muet: false, hub: None, entrees: vec![], recus: vec![], residu_faux: 0, config_seconde: None, rapport: vec![] }
 }
 
 /// Page F1D0, usage 1, une entrée et une sortie de 64 octets.
@@ -97,7 +99,7 @@ pub fn stockage() -> FauxPeripherique {
     config.extend_from_slice(&[9, 4, 0, 0, 2, 8, 6, 0x50, 0]);
     config.extend_from_slice(&[7, 5, 0x81, 2, 0, 2, 0]);
     config.extend_from_slice(&[7, 5, 0x02, 2, 0, 2, 0]);
-    FauxPeripherique { vitesse: 3, device, config, stall: None, hub: None, entrees: vec![], recus: vec![], residu_faux: 0, config_seconde: None, rapport: vec![] }
+    FauxPeripherique { vitesse: 3, device, config, stall: None, muet: false, hub: None, entrees: vec![], recus: vec![], residu_faux: 0, config_seconde: None, rapport: vec![] }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -608,6 +610,10 @@ impl Faux {
                 trb::DATA => donnees = Some((ici, t.ptr(), t.d[2] & 0x1ffff, t.d[3] & trb::ISP != 0)),
                 trb::STATUS => {
                     let p = setup.take().expect("Status sans Setup");
+                    let (port, route) = (self.slots[s as usize].port, self.slots[s as usize].route);
+                    if self.app(port, route).is_some_and(|a| a.muet) {
+                        return;
+                    }
                     if self.repondre(s, p, donnees.take(), ici) {
                         return;
                     }

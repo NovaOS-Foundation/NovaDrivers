@@ -38,6 +38,9 @@ const D_DEMARRAGE: u32 = 100_000;
 const D_COMMANDE: u32 = 1_000_000;
 const D_PORT: u32 = 500_000;
 const D_CONTROLE: u32 = 5_000_000;
+/// Derrière un port racine où un appareil s'est tu une fois : le délai de l'USB 2.0 (§9.2.6.4)
+/// et rien de plus. Un hub plein d'appareils muets figerait sinon tout l'USB plus d'une minute.
+const D_CONTROLE_COURT: u32 = 500_000;
 const PAS: u32 = 10;
 /// Tableau primaire de quatre flux de seize octets.
 const FLUX_OCTETS: usize = 64;
@@ -213,6 +216,8 @@ pub struct Controleur<H: Materiel> {
     pub slots_perdus: u32,
     /// Ports signalés par un Port Status Change Event (bit n = port n).
     pub changements: u64,
+    /// Ports racine derrière lesquels un appareil s'est tu, jusqu'au redémarrage du pilote.
+    muets: u64,
 }
 
 fn attendre<H: Materiel>(hw: &mut H, delai: u32, mut ok: impl FnMut(&mut H) -> bool) -> Option<u32> {
@@ -399,6 +404,7 @@ impl<H: Materiel> Controleur<H> {
             cadres: Reserve::neuve(),
             cadres_ep: Reserve::neuve(),
             slots_perdus: 0,
+            muets: 0,
             changements: 0,
         })
     }
@@ -667,6 +673,8 @@ impl<H: Materiel> Controleur<H> {
             return Err(Erreur::Refus("slot inconnu"));
         };
         let tampon = sl.tampon;
+        let racine = 1u64 << sl.place.port;
+        let delai = if self.muets & racine != 0 { D_CONTROLE_COURT } else { D_CONTROLE };
         // Rien d'un transfert précédent ne doit passer pour une réponse.
         tampon.effacer();
         let trt = if longueur == 0 { 0 } else { 3 };
@@ -681,13 +689,14 @@ impl<H: Materiel> Controleur<H> {
 
         let mut residu = 0u32;
         loop {
-            let r = self.attendre_evenement(D_CONTROLE, "transfert de contrôle", |e| {
+            let r = self.attendre_evenement(delai, "transfert de contrôle", |e| {
                 // Une erreur peut désigner la première étape : l'ignorer ferait attendre tout le délai.
                 e.type_() == trb::EV_TRANSFERT && e.slot() == slot && (e.ptr() == statut || Some(e.ptr()) == donnees || e.ptr() == demande)
             });
             let e = match r {
                 Ok(e) => e,
                 Err(Erreur::Delai(n)) => {
+                    self.muets |= racine;
                     let _ = self.commande(Trb::stop_endpoint(slot, 1));
                     self.reprendre_ep0(slot)?;
                     return Err(Erreur::Delai(n));
