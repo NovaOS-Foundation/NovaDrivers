@@ -112,6 +112,8 @@ pub struct Bilan {
     /// Plus long moment sans regarder les ordres : les claviers y sont figés.
     pub gel_ms: u64,
 }
+/// Temps laissé à un hub pour annoncer un retrait.
+const RETRAIT_US: u64 = 500_000;
 struct Monde {
     u: Entree,
     alea: u64,
@@ -127,9 +129,9 @@ struct Monde {
     bloque: bool,
     fini_a: Option<u64>,
     dernier_ordre: u64,
-    /// Ordres demandés par le pilote, et ce compte au dernier retrait d'un appareil.
-    ordres: u64,
+    /// Dernier retrait d'un appareil, et pas entiers du pilote depuis qu'il a dû l'apprendre.
     retrait: u64,
+    ordres: u64,
     travail: Option<Travail>,
     mode: Mode,
     bilan: Bilan,
@@ -199,7 +201,7 @@ fn battre() {
                 let n = machine().partis.len();
                 geste(m);
                 if machine().partis.len() != n {
-                    m.retrait = m.ordres;
+                    (m.retrait, m.ordres) = (us(), 0);
                 }
                 const D: [u64; 8] = [0, 4, 20, 100, 500, 1100, 2000, 3000];
                 m.prochaine = us() + 1000 * D[m.u.octet() as usize % 8];
@@ -448,8 +450,8 @@ fn sereine(voulu: fn(&Genre) -> bool) -> Option<usize> {
     m.apps.iter().flatten().for_each(|a| voir(a, true, voulu, &mut n));
     let w = w();
     // Un remplaçant déjà branché ne sert pas tant que le pilote n'a pas vu partir l'ancien :
-    // il lui faut deux pas entiers.
-    let vu = w.ordres > w.retrait + 1;
+    // un hub met un moment à le dire, puis il faut deux pas entiers.
+    let vu = w.ordres > 1;
     (n.0 != 0 && n.1 && vu && w.sert && w.fini_a.is_none() && w.mode == Mode::Appareils).then_some(m.partis.len())
 }
 fn est_support(g: &Genre) -> bool {
@@ -545,7 +547,7 @@ pub fn portail(cle: u64, demande: u64, valeur: u64) -> Result<u64, u64> {
         fil::ORDRE => {
             let gel = us() - core::mem::replace(&mut m.dernier_ordre, us());
             m.bilan.gel_ms = m.bilan.gel_ms.max(gel / 1000);
-            m.ordres += 1;
+            m.ordres += (us() - m.retrait > RETRAIT_US) as u64;
         }
         fil::AVIS => match detail as u8 {
             fil::A_FAUTE if m.mode == Mode::Appareils => {
@@ -588,7 +590,7 @@ pub fn essai(donnees: &[u8], mode: Mode) -> Bilan {
     unsafe {
         *W.0.get() = Some(Monde {
             u, alea: graine, tic: 0, vus: 0, prochaine: 0, sert: false, dans_tic: false, interne: c & 1 == 0, accord: false, verrou: false,
-            bloque: false, fini_a: None, dernier_ordre: 0, ordres: 0, retrait: 0, travail: None, mode, bilan: Bilan::default(),
+            bloque: false, fini_a: None, dernier_ordre: 0, ordres: 2, retrait: 0, travail: None, mode, bilan: Bilan::default(),
         });
     }
     crate::materiel::installer(Entree::neuve(donnees, 0), mode);

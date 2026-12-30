@@ -208,7 +208,7 @@ impl App {
         Some(Rep::Octets(match &mut self.genre {
             Genre::Clavier { frappes } => frappes.pop_front()?.to_vec(),
             Genre::Hub { ports, .. } => {
-                let m = ports.iter().enumerate().fold(0u16, |m, (i, p)| if p.change != 0 { m | 2 << i } else { m });
+                let m = ports.iter().enumerate().fold(0u64, |m, (i, p)| if p.change != 0 { m | 2 << i } else { m });
                 if m == 0 {
                     return None;
                 }
