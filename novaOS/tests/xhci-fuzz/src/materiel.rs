@@ -64,6 +64,8 @@ pub struct App {
     pub menteur: bool,
     /// Réponses honnêtes promises avant le prochain choix.
     sages: u32,
+    /// Slot qui lui a donné son adresse ; 0 pour un appareil qui vient d'être branché.
+    slot: u8,
 }
 
 const RAPPORT_FIDO: [u8; 34] = [
@@ -102,7 +104,7 @@ impl App {
         let n = config.len() as u16;
         config[2..4].copy_from_slice(&n.to_le_bytes());
         let device = [18, 1, 0, if vitesse == 4 { 3 } else { 2 }, 0, 0, 0, mps0, 0x27, 6, 1, 0, 0, 0, 1, 2, 3, 1];
-        Self { vitesse, device, config, rapport: vec![], genre, menteur: false, sages: 0 }
+        Self { vitesse, device, config, rapport: vec![], genre, menteur: false, sages: 0, slot: 0 }
     }
     pub fn clavier(vitesse: u8) -> Self {
         let mut c = vec![9, 2, 0, 0, 1, 1, 0, 0xa0, 50];
@@ -620,6 +622,12 @@ impl Machine {
     pub fn app(&mut self, port: u8, route: u32) -> Option<&mut App> {
         Self::viser(&mut self.apps, port, route)
     }
+    /// L'appareil auquel ce slot a donné une adresse. Son remplaçant sur le même port n'en a pas
+    /// encore : il ne répond pas aux échanges destinés à l'ancien.
+    fn adresse(&mut self, s: u8) -> Option<&mut App> {
+        let sl = self.slots[s as usize];
+        self.app(sl.port, sl.route).filter(|a| a.slot == s)
+    }
     fn viser(apps: &mut [Option<App>; PORTS as usize], port: u8, route: u32) -> Option<&mut App> {
         let mut d = apps.get_mut((port as usize).checked_sub(1)?)?.as_mut()?;
         let mut r = route;
@@ -735,7 +743,7 @@ impl Machine {
             let l = (t.d[2] & 0x1ffff) as usize;
             self.p(t.ptr(), l);
             let adresse = dci >> 1 | (dci & 1) << 7;
-            let r = match self.app(sl.port, sl.route) {
+            let r = match self.adresse(s) {
                 None => Rep::Erreur(trb::CC_TRANSACTION),
                 Some(a) if dci & 1 == 1 => match a.donner(adresse) {
                     Some(r) => match self.mentir(sl.port, sl.route, r) {
@@ -751,7 +759,7 @@ impl Machine {
                         None => return,
                         Some(Rep::Erreur(c)) => Rep::Erreur(c),
                         Some(_) => {
-                            self.app(sl.port, sl.route).unwrap().recevoir(adresse, &b);
+                            self.adresse(s).unwrap().recevoir(adresse, &b);
                             Rep::Octets(b)
                         }
                     }
@@ -808,7 +816,7 @@ impl Machine {
                 trb::STATUS => {
                     let (debut, p) = setup.take().unwrap_or_else(|| fautif!(self, "Status sans Setup"));
                     let d = donnees.take();
-                    let r = match self.app(sl.port, sl.route) {
+                    let r = match self.adresse(s) {
                         None => Some(Rep::Erreur(trb::CC_TRANSACTION)),
                         Some(a) => {
                             let r = a.controle(p);
@@ -828,7 +836,7 @@ impl Machine {
                         }
                         Some(Rep::Octets(b)) => {
                             if let Some((a, tampon, l)) = d {
-                                if b.len() > l && self.app(sl.port, sl.route).is_some_and(|a| a.menteur) && self.e.octet() & 1 != 0 {
+                                if b.len() > l && self.adresse(s).is_some_and(|a| a.menteur) && self.e.octet() & 1 != 0 {
                                     self.poser_etat(s, 1, 2);
                                     self.ev_transfert(a, 3, 0, s, 1);
                                     return;
@@ -898,6 +906,7 @@ impl Machine {
                             }
                             self.e32(sortie + 12, 2 << 27 | s as u32);
                             self.poser_etat(s, 1, 1);
+                            self.app(port, route).unwrap().slot = s;
                             1
                         }
                         _ => trb::CC_TRANSACTION,
