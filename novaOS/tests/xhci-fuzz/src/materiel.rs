@@ -240,6 +240,7 @@ impl App {
         let (honnete, ss) = (!self.menteur, self.vitesse == 4);
         match &mut self.genre {
             Genre::Support(s) => s.recevoir(adresse, b, honnete, ss),
+            Genre::Cle(_) if !honnete && (adresse == 4 && b.len() != 64 || adresse == 2 && !(b.len() >= 10 && matches!(b[0], 0x62 | 0x63 | 0x6f))) => {}
             Genre::Cle(c) if adresse == 4 => c.rapport(b),
             Genre::Cle(c) if adresse == 2 => c.message(b),
             _ => {}
@@ -271,7 +272,12 @@ impl Support {
     }
     fn recevoir(&mut self, adresse: u8, b: &[u8], honnete: bool, ss: bool) {
         if self.uas && adresse == 4 {
-            assert_eq!((b.len(), b[0]), (32, 1), "IU de commande");
+            // Un descripteur menteur a pu faire prendre cet endpoint pour un autre.
+            if honnete {
+                assert_eq!((b.len(), b[0]), (32, 1), "IU de commande");
+            } else if (b.len(), b[0]) != (32, 1) {
+                return;
+            }
             self.a_rendre.clear();
             self.etats.clear();
             self.a_recevoir = None;
