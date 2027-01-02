@@ -68,13 +68,14 @@ pub struct Echange {
     recus: usize,
     rang: u8,
     annuler: bool,
+    code: u8,
 }
 
 impl Echange {
     pub const fn neuf() -> Self {
         Self {
             phase: Phase::Close, alea: [0; 8], canal: [0; 4], demande: [0; DEMANDE_MAX], n: 0, partis: 0, reponse: [0; REPONSE_MAX],
-            attendus: 0, recus: 0, rang: 0, annuler: false,
+            attendus: 0, recus: 0, rang: 0, annuler: false, code: 0,
         }
     }
     /// `alea` distingue cette ouverture de canal d'une autre ; ce n'est pas un secret.
@@ -85,7 +86,7 @@ impl Echange {
             return false;
         }
         (self.phase, self.alea, self.n, self.partis, self.recus, self.attendus) = (Phase::Ouvrir, alea.to_le_bytes(), n, 0, 0, 0);
-        (self.rang, self.annuler) = (0, false);
+        (self.rang, self.annuler, self.code) = (0, false, 0);
         true
     }
     /// Demande et réponse effacées : elles peuvent porter un secret chiffré.
@@ -99,6 +100,10 @@ impl Echange {
     }
     pub fn reponse(&self) -> &[u8] {
         &self.reponse[..self.recus]
+    }
+    /// Code CTAPHID du dernier refus, ou zéro.
+    pub fn code(&self) -> u8 {
+        self.code
     }
     /// La clé répond alors qu'elle abandonne. Sans effet avant l'envoi entier.
     pub fn annuler(&mut self) {
@@ -169,6 +174,7 @@ impl Echange {
             }
             Phase::Envoi | Phase::Reponse if p[..4] == self.canal => {
                 if p[4] == C_ERREUR {
+                    self.code = p[7];
                     return Suite::Echec(Motif::Refus);
                 }
                 if self.phase == Phase::Envoi {

@@ -99,6 +99,7 @@ fn trames_hostiles() {
         let (dernier, avant) = v.split_last().unwrap();
         avant.iter().for_each(|p| assert_eq!(e.recevoir(p), Suite::EnCours));
         assert_eq!(e.recevoir(dernier), Suite::Echec(motif));
+        assert_eq!(e.code(), if motif == Motif::Refus { 6 } else { 0 });
         assert_eq!(e.recevoir(&longue[1]), Suite::EnCours, "échange clos");
     }
     // Réponse avant la fin de la demande.

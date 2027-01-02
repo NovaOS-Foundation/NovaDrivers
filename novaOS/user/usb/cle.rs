@@ -114,6 +114,10 @@ impl Voie {
         Ok(())
     }
 }
+/// Motif, et le code que la clé a donné avec son refus.
+fn echec(m: Motif, code: u8) -> u64 {
+    (m as u64) << 32 | u64::from(code)
+}
 fn effacer(b: &mut [u8]) {
     // Sûreté : chaque référence est exclusive et valide.
     b.iter_mut().for_each(|o| unsafe { core::ptr::write_volatile(o, 0) });
@@ -129,11 +133,13 @@ pub struct Lecteur {
     /// Dernier pas : un silence ne compte que si le pilote écoutait.
     vue: u64,
     tard: bool,
+    /// Échange raté d'une clé qu'on reprend : annoncé une fois qu'elle est partie.
+    ratee: Option<u64>,
 }
 
 impl Lecteur {
     pub const fn neuf() -> Self {
-        Self { cle: None, fido: cle::Echange::neuf(), carte: carte::Echange::neuf(), debut: 0, entendue: 0, vue: 0, tard: false }
+        Self { cle: None, fido: cle::Echange::neuf(), carte: carte::Echange::neuf(), debut: 0, entendue: 0, vue: 0, tard: false, ratee: None }
     }
     /// Arrivée et départ de la clé. Un départ termine l'échange en cours.
     pub fn suivre(&mut self, hw: Noyau, a: &Avis) {
@@ -143,7 +149,9 @@ impl Lecteur {
                 hw.avis(A_CLE, x.slot(), d.port, 0);
             }
             Avis::Depart(x) if self.cle.is_some_and(|(c, ..)| c == *x) => {
-                if self.en_cours() {
+                if let Some(v) = self.ratee.take() {
+                    hw.avis(A_CLE_FAITE, x.slot(), 0, v);
+                } else if self.en_cours() {
                     self.rendre(hw, Err(Motif::Partie));
                 }
                 self.cle = None;
@@ -165,6 +173,7 @@ impl Lecteur {
         };
         // Une commande de carte à puce commence par zéro, qu'aucune commande CTAP2 n'utilise.
         let a_carte = n != 0 && hw.appel(CLE_LIRE, 1, 0) as u8 == 0;
+        self.ratee = None;
         let pose = if a_carte { self.carte.commencer(n, remplir) } else { self.fido.commencer(alea ^ n as u64 ^ 0x4e6f_7661, n, remplir) };
         (self.debut, self.entendue, self.vue, self.tard) = (alea, alea, alea, false);
         let r = match self.cle {
@@ -193,7 +202,7 @@ impl Lecteur {
                 }
                 n as u64
             }
-            Err(m) => (m as u64) << 32,
+            Err(m) => echec(m, self.fido.code()),
         };
         self.fido.oublier();
         self.carte.oublier();
@@ -237,7 +246,16 @@ impl Lecteur {
                     let _ = p.oublier(cle, dci);
                 }
             }
-            self.rendre(hw, r);
+            match r {
+                // Sans cela, une clé bloquée refuse chaque échange jusqu'à ce qu'on la débranche.
+                // Le service n'est prévenu qu'à son départ : il attend alors son retour.
+                Err(m @ (Motif::Delai | Motif::Refus | Motif::Trame)) if !a_carte => {
+                    self.ratee = Some(echec(m, self.fido.code()));
+                    self.fido.oublier();
+                    p.reprendre_cle(cle);
+                }
+                r => self.rendre(hw, r),
+            }
         }
         Ok(bouge)
     }
